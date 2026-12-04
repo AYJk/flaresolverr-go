@@ -497,6 +497,8 @@ func (p *Pool) createLauncher(proxyURL string) *launcher.Launcher {
 
 	// Memory limits for container environment
 	l = l.Set("js-flags", "--max-old-space-size=256").
+		Set("disk-cache-size", "1").
+		Set("media-cache-size", "1").
 		Set("disable-ipc-flooding-protection").
 		Set("disable-renderer-backgrounding")
 
@@ -810,6 +812,9 @@ func (p *Pool) SpawnWithProxy(ctx context.Context, proxyURL string) (*rod.Browse
 func (p *Pool) Acquire(ctx context.Context) (*rod.Browser, error) {
 	if p.closed.Load() {
 		return nil, types.ErrBrowserPoolClosed
+	}
+	if p.config.BrowserPoolSize == 0 {
+		return nil, fmt.Errorf("%w: browser pool disabled (BROWSER_POOL_SIZE=0)", types.ErrBrowserPoolTimeout)
 	}
 
 	const maxRetries = 5 // Prevent infinite retry if all browsers are unhealthy

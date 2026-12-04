@@ -11,6 +11,7 @@ import (
 	"mime"
 	"net/http"
 	"net/url"
+	"os/exec"
 	"strconv"
 	"strings"
 	"time"
@@ -187,7 +188,7 @@ func NewWithSelectors(pool *browser.Pool, sessions *session.Manager, cfg *config
 	log.Info().Str("user_agent", userAgent).Msg("Using browser's actual user agent")
 
 	// Startup browser test — verify browser can navigate to TEST_URL
-	if cfg.TestURL != "" {
+	if cfg.TestURL != "" && pool != nil && pool.Size() > 0 {
 		testBrowserStartup(pool, cfg.TestURL)
 	}
 
@@ -276,6 +277,15 @@ func getActualUserAgent(pool *browser.Pool) string {
 	// Fallback user agent in case we can't get the real one
 	fallbackUA := "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/149.0.0.0 Safari/537.36"
 
+	if pool == nil || pool.Size() == 0 {
+		if pool != nil {
+			if ua := detectUserAgentFromBinary(pool.GetBrowserPath()); ua != "" {
+				return ua
+			}
+		}
+		return fallbackUA
+	}
+
 	// Acquire a browser to get the real user agent
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
@@ -309,6 +319,31 @@ func getActualUserAgent(pool *browser.Pool) string {
 	log.Debug().Str("browser_ua", ua).Msg("Using browser's actual user agent")
 
 	return ua
+}
+
+// detectUserAgentFromBinary derives a reduced Chrome User-Agent from `<browser> --version`
+// without launching a browser process (used when BROWSER_POOL_SIZE=0).
+func detectUserAgentFromBinary(browserPath string) string {
+	if browserPath == "" {
+		return ""
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, browserPath, "--version").Output()
+	if err != nil {
+		log.Warn().Err(err).Str("browser_path", browserPath).Msg("Could not detect browser version from binary")
+		return ""
+	}
+	for _, field := range strings.Fields(string(out)) {
+		major, _, hasDot := strings.Cut(field, ".")
+		if !hasDot || major == "" {
+			continue
+		}
+		if n, err := strconv.Atoi(major); err == nil && n >= 100 && n <= 999 {
+			return fmt.Sprintf("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/%d.0.0.0 Safari/537.36", n)
+		}
+	}
+	return ""
 }
 
 // DomainStats returns the domain statistics manager.
@@ -356,6 +391,12 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// Serve Prometheus metrics
 	if r.URL.Path == "/metrics" {
 		h.handleMetrics(w)
+		return
+	}
+
+	// In-page warm session fetch (avoids full page reload)
+	if r.URL.Path == "/fetch" {
+		h.handleFetch(w, r, startTime)
 		return
 	}
 

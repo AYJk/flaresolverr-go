@@ -272,3 +272,19 @@ func TestValidate_LogLevelCaseInsensitive(t *testing.T) {
 		})
 	}
 }
+
+func TestValidate_BrowserPoolSizeZeroAllowed(t *testing.T) {
+	t.Setenv("BROWSER_POOL_SIZE", "0")
+	cfg := Load()
+	cfg.Validate()
+	if cfg.BrowserPoolSize != 0 {
+		t.Errorf("BrowserPoolSize = %d for BROWSER_POOL_SIZE=0, want 0", cfg.BrowserPoolSize)
+	}
+
+	t.Setenv("BROWSER_POOL_SIZE", "-1")
+	cfg = Load()
+	cfg.Validate()
+	if cfg.BrowserPoolSize != 3 {
+		t.Errorf("BrowserPoolSize = %d for BROWSER_POOL_SIZE=-1, want default 3", cfg.BrowserPoolSize)
+	}
+}

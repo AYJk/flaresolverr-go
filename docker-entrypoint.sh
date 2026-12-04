@@ -29,13 +29,14 @@ rm -f "$X_LOCK" "$X_SOCKET"
 # the container being stopped, the browsers have lost their display and cannot
 # recover, so the application is killed. The container then exits non-zero and
 # the restart policy brings up a clean one.
-#   -screen 0 creates a 1920x1080 screen with 24-bit color depth
+#   -screen 0 creates a virtual screen (default 1920x1080x24; override via XVFB_RESOLUTION)
 #   -ac disables access control (the socket is only reachable in the container)
 #   -nolisten tcp keeps the X server off the network
+XVFB_RESOLUTION="${XVFB_RESOLUTION:-1920x1080x24}"
 (
     stopping=""
     trap 'stopping=1' TERM INT
-    Xvfb ":${DISPLAY_NUM}" -screen 0 1920x1080x24 -ac -nolisten tcp || true
+    Xvfb ":${DISPLAY_NUM}" -screen 0 "${XVFB_RESOLUTION}" -ac -nolisten tcp || true
     if [ -n "$stopping" ]; then
         exit 0
     fi

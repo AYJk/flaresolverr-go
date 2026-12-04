@@ -301,8 +301,8 @@ func (c *Config) Validate() {
 		}
 	}
 
-	// Pool size validation with upper bound
-	if c.BrowserPoolSize < 1 {
+	// Pool size validation with upper bound (0 disables pre-warmed stateless pool for session-only mode)
+	if c.BrowserPoolSize < 0 {
 		log.Warn().Int("size", c.BrowserPoolSize).Msg("Invalid pool size, using default 3")
 		c.BrowserPoolSize = 3
 	} else if c.BrowserPoolSize > maxBrowserPoolSize {
