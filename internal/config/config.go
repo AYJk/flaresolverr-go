@@ -53,6 +53,9 @@ type Config struct {
 	// Off by default: the sandbox needs user namespaces or a seccomp profile
 	// that the default Docker runtime does not grant.
 	BrowserSandbox bool
+	// LowMemoryMode trades software Vulkan/1080p compositing for lower RAM
+	// usage on constrained hosts (LOW_MEMORY_MODE).
+	LowMemoryMode bool
 
 	// Pool settings - CRITICAL for memory efficiency
 	BrowserPoolSize    int
@@ -178,6 +181,7 @@ func Load() *Config {
 		Headless:       getEnvBool("HEADLESS", true),
 		BrowserPath:    getEnvString("BROWSER_PATH", ""),
 		BrowserSandbox: getEnvBool("BROWSER_SANDBOX", false),
+		LowMemoryMode:  getEnvBool("LOW_MEMORY_MODE", false),
 
 		// Pool - These defaults are tuned for memory efficiency
 		BrowserPoolSize:    getEnvInt("BROWSER_POOL_SIZE", 3),

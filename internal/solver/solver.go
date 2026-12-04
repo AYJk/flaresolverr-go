@@ -1761,10 +1761,18 @@ func (s *Solver) solveLoop(ctx context.Context, page *rod.Page, sp solveParams) 
 
 		// For invisible Turnstile: a cf_clearance cookie means the challenge is
 		// solved even if the widget is still visible on the page. On a full-page
-		// interstitial that only holds for a cookie minted during this request.
+		// interstitial that only holds for a cookie minted during this request,
+		// AND we must wait for the interstitial to redirect to the target page
+		// before building the result (otherwise we return the "Just a moment..." HTML).
 		if s.clearanceProvesSolved(page, challengeInTitle, sp.knownClearance) {
-			log.Info().Msg("cf_clearance cookie present - challenge solved (invisible Turnstile)")
-			return s.buildResult(ctx, page, sp)
+			if !challengeInTitle {
+				log.Info().Msg("cf_clearance cookie present - challenge solved (invisible Turnstile)")
+				return s.buildResult(ctx, page, sp)
+			}
+			log.Info().Msg("Fresh cf_clearance minted on interstitial - waiting for post-challenge redirect")
+			if s.waitForPostClearanceRedirect(ctx, page, url) {
+				return s.buildResult(ctx, page, sp)
+			}
 		}
 
 		// Check for access denied — but only after giving the JS challenge
@@ -1816,7 +1824,7 @@ func (s *Solver) solveLoop(ctx context.Context, page *rod.Page, sp solveParams) 
 				Msg("Turnstile detected, attempting to solve...")
 
 			// Try native solving methods first (Methods 1-5)
-			if err := s.solveTurnstile(ctx, page, sp.tabsTillVerify); err != nil {
+			if err := s.solveTurnstile(ctx, page, sp.tabsTillVerify, challengeInTitle, sp.knownClearance); err != nil {
 				// Fix: Log but continue - Turnstile solve is best-effort, the loop will
 				// check again and return error if challenge persists past timeout
 				log.Warn().Err(err).Msg("Turnstile solve attempt failed, will retry")
@@ -1977,7 +1985,7 @@ func (s *Solver) detectChallenge(html string) ChallengeType {
 //
 // Parameters:
 //   - tabsTillVerify: Number of Tab presses to reach the Turnstile checkbox (0 uses default)
-func (s *Solver) solveTurnstile(ctx context.Context, page *rod.Page, tabsTillVerify int) error {
+func (s *Solver) solveTurnstile(ctx context.Context, page *rod.Page, tabsTillVerify int, onInterstitial bool, knownClearance map[string]struct{}) error {
 	log.Debug().Msg("Attempting to solve Turnstile challenge with humanized timing")
 
 	// Phase 2: Randomized wait for Turnstile to fully initialize (400-700ms)
@@ -2008,7 +2016,7 @@ func (s *Solver) solveTurnstile(ctx context.Context, page *rod.Page, tabsTillVer
 		var err error
 		switch method {
 		case "wait":
-			err = s.solveTurnstileWait(ctx, page)
+			err = s.solveTurnstileWait(ctx, page, onInterstitial, knownClearance)
 		case "shadow":
 			err = s.solveTurnstileShadow(ctx, page)
 		case "keyboard":
@@ -2033,7 +2041,7 @@ func (s *Solver) solveTurnstile(ctx context.Context, page *rod.Page, tabsTillVer
 		}
 
 		// Check for success (method completed without error)
-		if s.isTurnstileSolved(page) {
+		if s.isTurnstileSolvedFor(page, onInterstitial, knownClearance) {
 			log.Info().Str("method", method).Msg("Turnstile solved!")
 
 			// Record successful method for future reference
@@ -2049,36 +2057,58 @@ func (s *Solver) solveTurnstile(ctx context.Context, page *rod.Page, tabsTillVer
 	return nil
 }
 
-// solveTurnstileWait uses passive waiting for invisible Turnstile to auto-solve.
-// This method is highly effective for invisible Turnstile (mode: 'invisible' or 'managed')
-// which automatically validates based on browser fingerprinting and behavior analysis.
-//
-// Detection risk: LOWEST - no interaction, just natural page behavior
-// Effectiveness: HIGH for invisible mode, LOW for explicit checkbox mode
-//
-// Phase 2: Uses randomized wait intervals for more natural behavior.
-// The wait is done in multiple shorter intervals with success checks in between.
-// For invisible Turnstile, the cf_clearance cookie may appear while the widget is still visible.
-func (s *Solver) solveTurnstileWait(ctx context.Context, page *rod.Page) error {
+// waitForPostClearanceRedirect waits for a Cloudflare interstitial page to
+// finish redirecting to the real target page after a fresh cf_clearance cookie
+// is minted. If the interstitial has not redirected after 4s, it triggers a
+// direct navigation to url so the browser loads the target with the new cookie.
+func (s *Solver) waitForPostClearanceRedirect(ctx context.Context, page *rod.Page, targetURL string) bool {
+	navigated := false
+	deadline := time.Now().Add(12 * time.Second)
+	for time.Now().Before(deadline) {
+		if ctx.Err() != nil {
+			return false
+		}
+		title, err := s.getPageTitle(page)
+		if err == nil && title != "" && !titleHasChallenge(title, s.getSelectors().ChallengeTitles) {
+			_ = page.Timeout(3 * time.Second).WaitLoad()
+			log.Info().Str("title", title).Msg("Post-clearance redirect completed")
+			return true
+		}
+		if !navigated && time.Until(deadline) <= 8*time.Second {
+			navigated = true
+			log.Info().Str("url", security.RedactURL(targetURL)).Msg("Interstitial did not auto-redirect after cf_clearance; navigating directly")
+			if navErr := page.Timeout(8 * time.Second).Navigate(targetURL); navErr != nil {
+				log.Debug().Err(navErr).Msg("Post-clearance direct navigate error")
+			} else {
+				_ = page.Timeout(5 * time.Second).WaitLoad()
+			}
+			continue
+		}
+		if !sleepWithContext(ctx, 400*time.Millisecond) {
+			return false
+		}
+	}
+	title, err := s.getPageTitle(page)
+	return err == nil && title != "" && !titleHasChallenge(title, s.getSelectors().ChallengeTitles)
+}
+
+func (s *Solver) solveTurnstileWait(ctx context.Context, page *rod.Page, onInterstitial bool, knownClearance map[string]struct{}) error {
 	log.Debug().Msg("Trying passive wait for invisible Turnstile auto-solve")
 
-	// Phase 2: Randomized wait intervals (4-6 seconds) instead of fixed 5 seconds
-	// Total wait time: up to ~30 seconds per attempt (invisible Turnstile can take 20-30s)
-	const maxWaitIterations = 6
+	// Bound passive wait to ~10-13s so interactive Turnstile reaches click methods quickly
+	const maxWaitIterations = 3
 
 	for i := 0; i < maxWaitIterations; i++ {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
 
-		// Phase 2: Randomized wait interval (4000-6000ms)
-		if !sleepWithContext(ctx, humanize.RandomDuration(4000, 6000)) {
+		if !sleepWithContext(ctx, humanize.RandomDuration(3000, 4500)) {
 			return fmt.Errorf("context canceled during wait")
 		}
 
-		// Check if cf_clearance cookie appeared (invisible Turnstile success indicator)
-		// This is the most reliable indicator for invisible mode
-		if s.hasCfClearanceCookie(page) {
+		// Check if a fresh cf_clearance cookie appeared (invisible Turnstile success indicator)
+		if s.clearanceProvesSolved(page, onInterstitial, knownClearance) {
 			log.Info().
 				Int("iteration", i+1).
 				Msg("cf_clearance cookie appeared - Turnstile auto-solved during passive wait")
@@ -2086,7 +2116,7 @@ func (s *Solver) solveTurnstileWait(ctx context.Context, page *rod.Page) error {
 		}
 
 		// Check if Turnstile auto-solved via token or success state
-		if s.isTurnstileSolved(page) {
+		if s.isTurnstileSolvedFor(page, onInterstitial, knownClearance) {
 			log.Info().
 				Int("iteration", i+1).
 				Msg("Turnstile success indicators detected during passive wait")
@@ -2231,9 +2261,13 @@ func extractDomainFromURL(rawURL string) string {
 // 3. Response token in DOM or via Turnstile API
 // 4. Widget disappeared
 func (s *Solver) isTurnstileSolved(page *rod.Page) bool {
+	return s.isTurnstileSolvedFor(page, false, nil)
+}
+
+func (s *Solver) isTurnstileSolvedFor(page *rod.Page, onInterstitial bool, knownClearance map[string]struct{}) bool {
 	// First check: cf_clearance cookie (most reliable indicator)
-	// For invisible Turnstile, this cookie appears when verification succeeds
-	if s.hasCfClearanceCookie(page) {
+	// On an interstitial, ignore stale cookies that were already present before navigation.
+	if s.clearanceProvesSolved(page, onInterstitial, knownClearance) {
 		log.Debug().Msg("isTurnstileSolved: cf_clearance cookie present")
 		return true
 	}
@@ -2600,9 +2634,9 @@ func (s *Solver) solveTurnstileClick(ctx context.Context, page *rod.Page) error 
 				continue
 			}
 
-			// Look for the checkbox using configured selectors
+			// Look for the checkbox using configured selectors (short timeout so closed shadow DOM never hangs)
 			for _, selector := range sel.TurnstileSelectors {
-				element, err := frame.Element(selector)
+				element, err := frame.Timeout(1500 * time.Millisecond).Element(selector)
 				if err != nil {
 					continue
 				}

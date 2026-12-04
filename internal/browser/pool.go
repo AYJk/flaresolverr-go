@@ -442,7 +442,7 @@ func (p *Pool) createLauncher(proxyURL string) *launcher.Launcher {
 	// process, so its render params (sitekey/action/cData/chlPageData) can no
 	// longer be captured via auto-attach. See internal/captcha/oopif.go and
 	// docs/INVESTIGATION-issue-11-oopif-probes.md.
-	disabledFeatures := "Translate,TranslateUI,BlinkGenPropertyTrees,WebRtcHideLocalIpsWithMdns"
+	disabledFeatures := "Translate,TranslateUI,BlinkGenPropertyTrees,WebRtcHideLocalIpsWithMdns,SpareRendererForSitePerProcess,OptimizationGuideOnDeviceModel,OptimizationGuideModelDownloading,OptimizationHints,OptimizationHintsFetching"
 	l = l.Set("disable-features", disabledFeatures)
 
 	// 4. Enable network service features (normal browser behavior)
@@ -454,11 +454,18 @@ func (p *Pool) createLauncher(proxyURL string) *launcher.Launcher {
 	// driver (via ANGLE) reports the real GPU if available.
 	// --ignore-gpu-blocklist allows Chrome to use GPUs it would normally blacklist.
 	// --disable-gpu-sandbox is required for GPU access in Docker containers.
-	l = l.Set("use-gl", "angle").
-		Set("use-angle", "vulkan").
-		Set("ignore-gpu-blocklist").
-		Set("enable-webgl"). // Explicitly enable WebGL
-		Set("enable-webgl2") // Enable WebGL 2.0
+	// In LowMemoryMode, skip software Vulkan (lavapipe/LLVM uses ~250MB RSS) and
+	// use software compositing instead.
+	if p.config.LowMemoryMode {
+		l = l.Set("disable-gpu-compositing").
+			Set("enable-low-end-device-mode")
+	} else {
+		l = l.Set("use-gl", "angle").
+			Set("use-angle", "vulkan").
+			Set("ignore-gpu-blocklist").
+			Set("enable-webgl"). // Explicitly enable WebGL
+			Set("enable-webgl2") // Enable WebGL 2.0
+	}
 
 	// 6. Ignore certificate errors (like original FlareSolverr)
 	// Required for some proxies and helps avoid SSL-related detection
@@ -481,8 +488,12 @@ func (p *Pool) createLauncher(proxyURL string) *launcher.Launcher {
 		Set("disable-infobars").
 		Set("disable-search-engine-choice-screen")
 
-	// Window size - standard resolution
-	l = l.Set("window-size", "1920,1080")
+	// Window size - match compact Xvfb in LowMemoryMode, 1080p otherwise
+	if p.config.LowMemoryMode {
+		l = l.Set("window-size", "1280,720")
+	} else {
+		l = l.Set("window-size", "1920,1080")
+	}
 
 	// ========================================
 	// Performance & Stability
@@ -496,7 +507,11 @@ func (p *Pool) createLauncher(proxyURL string) *launcher.Launcher {
 		Set("safebrowsing-disable-auto-update")
 
 	// Memory limits for container environment
-	l = l.Set("js-flags", "--max-old-space-size=256").
+	jsMaxOldSpace := "--max-old-space-size=256"
+	if p.config.LowMemoryMode {
+		jsMaxOldSpace = "--max-old-space-size=192"
+	}
+	l = l.Set("js-flags", jsMaxOldSpace).
 		Set("disk-cache-size", "1").
 		Set("media-cache-size", "1").
 		Set("disable-ipc-flooding-protection").
