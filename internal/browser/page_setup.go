@@ -2,6 +2,7 @@ package browser
 
 import (
 	"fmt"
+	"os"
 
 	"github.com/go-rod/rod"
 	"github.com/go-rod/stealth"
@@ -66,19 +67,52 @@ type PageSetup struct {
 //
 // Only a failure to register go-rod/stealth is returned: without it the page
 // is trivially detected. The remaining steps log a warning and continue.
-func PreparePage(page *rod.Page, setup PageSetup) error {
-	if _, err := page.EvalOnNewDocument(keepNativeLanguagesScript); err != nil {
-		log.Warn().Err(err).Msg("Failed to register navigator.languages script")
-	}
-	if _, err := page.EvalOnNewDocument(stealth.JS); err != nil {
-		return fmt.Errorf("failed to register stealth script: %w", err)
-	}
-	if _, err := page.EvalOnNewDocument(restoreNativeLanguagesScript); err != nil {
-		log.Warn().Err(err).Msg("Failed to register navigator.languages script")
-	}
+// minimalStealthScript is the EXP_MINIMAL_STEALTH path: the smallest patch set
+// that hides the CDP automation flag, with Function.prototype.toString masked
+// so the patch itself is not readable. It deliberately leaves navigator
+// plugins, languages, chrome.* and WebGL exactly as the real browser reports
+// them, matching the stock chromedriver control that passes Cloudflare.
+const minimalStealthScript = `(() => {
+  try {
+    const nativeToString = Function.prototype.toString;
+    const masked = new WeakSet();
+    const toStringWrapper = function toString() {
+      if (masked.has(this)) {
+        return 'function ' + (this.name || '') + '() { [native code] }';
+      }
+      return nativeToString.call(this);
+    };
+    masked.add(toStringWrapper);
+    Object.defineProperty(Function.prototype, 'toString', {
+      value: toStringWrapper, writable: true, configurable: true
+    });
+    const getter = function webdriver() { return false; };
+    masked.add(getter);
+    Object.defineProperty(Navigator.prototype, 'webdriver', {
+      get: getter, configurable: true
+    });
+  } catch (e) {}
+})();`
 
-	if err := ApplyGate2Corrections(page); err != nil {
-		log.Warn().Err(err).Msg("Failed to apply gate-2 fingerprint corrections")
+func PreparePage(page *rod.Page, setup PageSetup) error {
+	if os.Getenv("EXP_MINIMAL_STEALTH") == "1" {
+		if _, err := page.EvalOnNewDocument(minimalStealthScript); err != nil {
+			return fmt.Errorf("failed to register minimal stealth script: %w", err)
+		}
+	} else {
+		if _, err := page.EvalOnNewDocument(keepNativeLanguagesScript); err != nil {
+			log.Warn().Err(err).Msg("Failed to register navigator.languages script")
+		}
+		if _, err := page.EvalOnNewDocument(stealth.JS); err != nil {
+			return fmt.Errorf("failed to register stealth script: %w", err)
+		}
+		if _, err := page.EvalOnNewDocument(restoreNativeLanguagesScript); err != nil {
+			log.Warn().Err(err).Msg("Failed to register navigator.languages script")
+		}
+
+		if err := ApplyGate2Corrections(page); err != nil {
+			log.Warn().Err(err).Msg("Failed to apply gate-2 fingerprint corrections")
+		}
 	}
 
 	if setup.Timezone != "" {

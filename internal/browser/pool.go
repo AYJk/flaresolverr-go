@@ -347,6 +347,14 @@ func launchProxy(proxyURL, username, password string) *types.Proxy {
 func (p *Pool) createLauncher(proxyURL string) *launcher.Launcher {
 	l := launcher.New()
 
+	// EXP_ALIGN_FLAGS: experimental fingerprint alignment with stock
+	// FlareSolverr/chromedriver. It removes launcher flags that are unusual for
+	// a real desktop Chrome and keeps the stock Chromium feature set.
+	alignFlags := os.Getenv("EXP_ALIGN_FLAGS") == "1"
+	if alignFlags {
+		l = l.Delete("no-startup-window").Delete("disable-site-isolation-trials")
+	}
+
 	// Disable Rod's leakless watchdog (GitHub issue #10).
 	// leakless execs a helper binary from $TMPDIR/leakless-* to kill the browser
 	// if our process dies unexpectedly. That exec fails with "permission denied"
@@ -417,7 +425,11 @@ func (p *Pool) createLauncher(proxyURL string) *launcher.Launcher {
 	// - Allows fingerprinting and correlation of requests
 	// - Leaks internal network topology via ICE candidates
 	// - Can be used by bot detection to identify automated traffic
-	l = l.Set("force-webrtc-ip-handling-policy", "disable_non_proxied_udp")
+	// EXP_ALIGN_FLAGS leaves this at the stock Chrome default to match the
+	// control browser.
+	if !alignFlags {
+		l = l.Set("force-webrtc-ip-handling-policy", "disable_non_proxied_udp")
+	}
 
 	// ========================================
 	// CRITICAL: Anti-Detection Flags
@@ -443,10 +455,13 @@ func (p *Pool) createLauncher(proxyURL string) *launcher.Launcher {
 	// longer be captured via auto-attach. See internal/captcha/oopif.go and
 	// docs/INVESTIGATION-issue-11-oopif-probes.md.
 	disabledFeatures := "Translate,TranslateUI,BlinkGenPropertyTrees,WebRtcHideLocalIpsWithMdns,SpareRendererForSitePerProcess,OptimizationGuideOnDeviceModel,OptimizationGuideModelDownloading,OptimizationHints,OptimizationHintsFetching"
-	l = l.Set("disable-features", disabledFeatures)
-
-	// 4. Enable network service features (normal browser behavior)
-	l = l.Set("enable-features", "NetworkService,NetworkServiceInProcess")
+	if alignFlags {
+		l = l.Set("disable-features", "LocalNetworkAccessChecks")
+	} else {
+		l = l.Set("disable-features", disabledFeatures)
+		// 4. Enable network service features (normal browser behavior)
+		l = l.Set("enable-features", "NetworkService,NetworkServiceInProcess")
+	}
 
 	// 5. WebGL — prefer system GPU via ANGLE/Vulkan, fallback to SwiftShader
 	// SwiftShader reports "SwiftShader Device (0x0000C0DE)" which is an instant
@@ -459,7 +474,7 @@ func (p *Pool) createLauncher(proxyURL string) *launcher.Launcher {
 	if p.config.LowMemoryMode {
 		l = l.Set("disable-gpu-compositing").
 			Set("enable-low-end-device-mode")
-	} else {
+	} else if !alignFlags {
 		l = l.Set("use-gl", "angle").
 			Set("use-angle", "vulkan").
 			Set("ignore-gpu-blocklist").
@@ -469,7 +484,7 @@ func (p *Pool) createLauncher(proxyURL string) *launcher.Launcher {
 
 	// 6. Ignore certificate errors (like original FlareSolverr)
 	// Required for some proxies and helps avoid SSL-related detection
-	if p.config.IgnoreCertErrors {
+	if p.config.IgnoreCertErrors || alignFlags {
 		l = l.Set("ignore-certificate-errors")
 		l = l.Set("ignore-ssl-errors")
 	}
@@ -487,6 +502,9 @@ func (p *Pool) createLauncher(proxyURL string) *launcher.Launcher {
 		Set("no-default-browser-check").
 		Set("disable-infobars").
 		Set("disable-search-engine-choice-screen")
+	if alignFlags {
+		l = l.Set("start-maximized").Set("test-type")
+	}
 
 	// Window size - match compact Xvfb in LowMemoryMode, 1080p otherwise
 	if p.config.LowMemoryMode {
@@ -518,7 +536,9 @@ func (p *Pool) createLauncher(proxyURL string) *launcher.Launcher {
 		Set("disable-renderer-backgrounding")
 
 	// GPU sandbox - required for container environments
-	l = l.Set("disable-gpu-sandbox")
+	if !alignFlags {
+		l = l.Set("disable-gpu-sandbox")
+	}
 
 	// ARM-specific: Use software compositing since hardware GPU compositing
 	// may not be available on ARM devices (Raspberry Pi, etc.)

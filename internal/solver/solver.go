@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -1718,6 +1719,20 @@ func (s *Solver) solveLoop(ctx context.Context, page *rod.Page, sp solveParams) 
 	// Track Turnstile solve attempts for external solver fallback
 	turnstileAttempts := 0
 
+	// EXP_ZERO_RUNTIME: while a full-page interstitial is expected to solve
+	// passively, poll only Target info (title) and cookies. Runtime/DOM calls
+	// are what a challenge page can observe and use to keep the challenge
+	// alive, so they stay out of this window entirely. After the window the
+	// normal click path resumes for genuinely interactive widgets.
+	zeroRuntime := os.Getenv("EXP_ZERO_RUNTIME") == "1"
+	passiveSeconds := 150
+	if raw := os.Getenv("EXP_PASSIVE_SECONDS"); raw != "" {
+		if value, err := strconv.Atoi(raw); err == nil && value > 0 {
+			passiveSeconds = value
+		}
+	}
+	passiveDeadline := time.Now().Add(time.Duration(passiveSeconds) * time.Second)
+
 	for attempt := 0; attempt < maxAttempts; attempt++ {
 		// Check context at the start of each iteration to fail fast
 		// This is the primary cancellation check point
@@ -1741,6 +1756,56 @@ func (s *Solver) solveLoop(ctx context.Context, page *rod.Page, sp solveParams) 
 
 		// Check if title indicates a challenge
 		challengeInTitle := titleHasChallenge(title, s.getSelectors().ChallengeTitles)
+
+		// EXP_PYSTYLE: emulate stock FlareSolverr's click_verify loop exactly:
+		// only Target-info title polling, cookie checks, and keyboard Tab+Space.
+		// No DOM queries, no shadow traversal, no mouse input. Kept as an
+		// experiment until it is proven against flagged egresses.
+		if os.Getenv("EXP_PYSTYLE") == "1" && challengeInTitle {
+			if s.clearanceProvesSolved(page, true, sp.knownClearance) {
+				log.Info().Msg("Fresh cf_clearance minted on interstitial (pystyle) - waiting for post-challenge redirect")
+				if s.waitForPostClearanceRedirect(ctx, page, url) {
+					return s.buildResult(ctx, page, sp)
+				}
+				return nil, types.NewChallengeTimeoutError(url)
+			}
+			if !sleepWithContext(ctx, humanize.RandomDuration(5000, 5500)) {
+				return nil, types.NewChallengeTimeoutError(url)
+			}
+			if err := page.Keyboard.Press(input.Tab); err != nil {
+				log.Debug().Err(err).Msg("pystyle Tab press failed")
+			}
+			if !sleepWithContext(ctx, humanize.RandomDuration(80, 150)) {
+				return nil, types.NewChallengeTimeoutError(url)
+			}
+			if !sleepWithContext(ctx, time.Second) {
+				return nil, types.NewChallengeTimeoutError(url)
+			}
+			if err := page.Keyboard.Press(input.Space); err != nil {
+				log.Debug().Err(err).Msg("pystyle Space press failed")
+			}
+			log.Info().Msg("Sent keyboard Tab+Space for Turnstile (pystyle)")
+			if !sleepWithContext(ctx, 2*time.Second) {
+				return nil, types.NewChallengeTimeoutError(url)
+			}
+			continue
+		}
+
+		if zeroRuntime && challengeInTitle && time.Now().Before(passiveDeadline) {
+			// Cookie inspection only: page.Cookies uses Target info and
+			// Network.getCookies, neither of which the page can observe.
+			if s.clearanceProvesSolved(page, true, sp.knownClearance) {
+				log.Info().Msg("Fresh cf_clearance minted on interstitial (passive) - waiting for post-challenge redirect")
+				if s.waitForPostClearanceRedirect(ctx, page, url) {
+					return s.buildResult(ctx, page, sp)
+				}
+				return nil, types.NewChallengeTimeoutError(url)
+			}
+			if !sleepWithContext(ctx, humanize.RandomPollInterval()) {
+				return nil, types.NewChallengeTimeoutError(url)
+			}
+			continue
+		}
 
 		// Check if any challenge selector is present
 		challengeSelector := s.findChallengeSelector(page)
@@ -2005,6 +2070,12 @@ func (s *Solver) solveTurnstile(ctx context.Context, page *rod.Page, tabsTillVer
 
 	// Get method order based on past success for this domain
 	methods := s.getTurnstileMethodOrder(domain)
+	if onInterstitial && os.Getenv("EXP_NO_MOUSE") == "1" {
+		// EXP_NO_MOUSE: CDP-dispatched mouse events can be detected as
+		// automation ("CDP mouse leak"). Keyboard activation and passive
+		// waiting are the same input path the stock chromedriver control uses.
+		methods = []string{"wait", "keyboard"}
+	}
 
 	log.Debug().
 		Strs("method_order", methods).
@@ -2061,6 +2132,21 @@ func (s *Solver) solveTurnstile(ctx context.Context, page *rod.Page, tabsTillVer
 	return nil
 }
 
+// waitLoadExperiment waits for the navigation to settle without
+// Runtime.evaluate when EXP_NO_RUNTIME_WAIT is set. rod's WaitLoad evaluates
+// a JS helper inside the page, which a challenge page can observe; the stock
+// chromedriver control waits through WebDriver instead. The experiment uses a
+// short settle sleep and lets the title polling detect the actual document.
+func (s *Solver) waitLoadExperiment(ctx context.Context, page *rod.Page) error {
+	if os.Getenv("EXP_NO_RUNTIME_WAIT") == "1" {
+		if !sleepWithContext(ctx, 2500*time.Millisecond) {
+			return ctx.Err()
+		}
+		return nil
+	}
+	return page.Context(ctx).WaitLoad()
+}
+
 // postClearanceGrace bounds how long a full-page interstitial may take to
 // redirect after a fresh cf_clearance is minted. Cloudflare's own redirect can
 // take well over a minute on a slow proxy egress (measured ~80s through a
@@ -2089,7 +2175,9 @@ func (s *Solver) waitForPostClearanceRedirect(ctx context.Context, page *rod.Pag
 		}
 		title, err := s.getPageTitle(page)
 		if err == nil && title != "" && !titleHasChallenge(title, s.getSelectors().ChallengeTitles) {
-			_ = page.Timeout(3 * time.Second).WaitLoad()
+			if os.Getenv("EXP_NO_RUNTIME_WAIT") != "1" {
+				_ = page.Timeout(3 * time.Second).WaitLoad()
+			}
 			log.Info().
 				Str("title", title).
 				Dur("waited", time.Since(started)).
@@ -3481,7 +3569,7 @@ func (s *Solver) SolveWithPage(ctx context.Context, page *rod.Page, opts *SolveO
 	}
 
 	// Wait for load
-	if err := page.Context(solveCtx).WaitLoad(); err != nil {
+	if err := s.waitLoadExperiment(solveCtx, page); err != nil {
 		log.Warn().Err(err).Msg("WaitLoad failed, continuing anyway")
 	}
 
