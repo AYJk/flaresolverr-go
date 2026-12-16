@@ -203,3 +203,33 @@ func TestLockOperation_Queue(t *testing.T) {
 	}
 	s.UnlockOperation()
 }
+
+func TestDestroy_CancelsActiveOperationAndReleasesPromptly(t *testing.T) {
+	m := &Manager{
+		sessions: make(map[string]*Session),
+		stopCh:   make(chan struct{}),
+	}
+	sess := &Session{
+		ID:        "stuck-op",
+		Page:      nil,
+		CreatedAt: time.Now(),
+	}
+	// Simulate an active page reference held by an in-flight solve or /fetch.
+	sess.refCount.Store(1)
+	m.sessions[sess.ID] = sess
+
+	opCtx, cancelOp := context.WithCancel(context.Background())
+	sess.SetActiveCancel(cancelOp)
+	go func() {
+		<-opCtx.Done()
+		sess.ReleasePage()
+	}()
+
+	start := time.Now()
+	if err := m.Destroy(sess.ID); err != nil {
+		t.Fatalf("Destroy() failed: %v", err)
+	}
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Errorf("Destroy() took %v, expected immediate cancellation", elapsed)
+	}
+}

@@ -237,3 +237,29 @@ func TestEffectiveMemoryLimitMB(t *testing.T) {
 		})
 	}
 }
+
+func TestCheckMemory_InvokesPressureHookWhenPoolEmpty(t *testing.T) {
+	const mb = 1024 * 1024
+	p := &Pool{
+		config:    &config.Config{BrowserPoolSize: 0, MaxMemoryMB: 512},
+		available: make(chan *rod.Browser),
+		stopCh:    make(chan struct{}),
+		readMemory: func() (memorySample, bool) {
+			return memorySample{bytes: 640 * mb, source: "test"}, true
+		},
+	}
+	hookCalls := 0
+	p.SetMemoryPressureHook(func() int {
+		hookCalls++
+		return 2
+	})
+
+	now := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+	last, supported := p.checkMemory(now, time.Time{})
+	if !supported || !last.Equal(now) {
+		t.Fatalf("checkMemory() = (%v, %v), want (%v, true)", last, supported, now)
+	}
+	if hookCalls != 1 {
+		t.Errorf("pressure hook calls = %d, want 1", hookCalls)
+	}
+}

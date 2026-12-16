@@ -8,10 +8,13 @@ import (
 	"github.com/rs/zerolog/log"
 )
 
-// Default viewport applied to every page.
+// Default and low-memory viewports applied to pages, matching the configured
+// Xvfb screen and Chromium --window-size dimensions.
 const (
-	DefaultViewportWidth  = 1920
-	DefaultViewportHeight = 1080
+	DefaultViewportWidth    = 1920
+	DefaultViewportHeight   = 1080
+	LowMemoryViewportWidth  = 1280
+	LowMemoryViewportHeight = 720
 )
 
 // go-rod/stealth replaces navigator.languages with a fixed ['en-US', 'en'].
@@ -51,6 +54,25 @@ type PageSetup struct {
 	// Timezone is an IANA timezone ID applied through CDP. Empty leaves the
 	// browser's own timezone.
 	Timezone string
+
+	// LowMemoryMode selects the compact 1280x720 viewport so CDP emulation
+	// matches the 1280x720 Xvfb screen and --window-size in LOW_MEMORY_MODE.
+	LowMemoryMode bool
+
+	// ViewportWidth and ViewportHeight optionally override the default viewport
+	// dimensions when both are positive.
+	ViewportWidth  int
+	ViewportHeight int
+}
+
+func (s PageSetup) viewportDimensions() (int, int) {
+	if s.ViewportWidth > 0 && s.ViewportHeight > 0 {
+		return s.ViewportWidth, s.ViewportHeight
+	}
+	if s.LowMemoryMode {
+		return LowMemoryViewportWidth, LowMemoryViewportHeight
+	}
+	return DefaultViewportWidth, DefaultViewportHeight
 }
 
 // PreparePage applies the anti-detection setup to a blank page, before its
@@ -77,10 +99,6 @@ func PreparePage(page *rod.Page, setup PageSetup) error {
 		log.Warn().Err(err).Msg("Failed to register navigator.languages script")
 	}
 
-	if err := ApplyGate2Corrections(page); err != nil {
-		log.Warn().Err(err).Msg("Failed to apply gate-2 fingerprint corrections")
-	}
-
 	if setup.Timezone != "" {
 		if err := ApplyTimezoneOverride(page, setup.Timezone); err != nil {
 			log.Warn().Err(err).Str("timezone", setup.Timezone).Msg("Failed to apply timezone override")
@@ -93,7 +111,8 @@ func PreparePage(page *rod.Page, setup PageSetup) error {
 		}
 	}
 
-	if err := SetViewport(page, DefaultViewportWidth, DefaultViewportHeight); err != nil {
+	vpWidth, vpHeight := setup.viewportDimensions()
+	if err := SetViewport(page, vpWidth, vpHeight); err != nil {
 		log.Warn().Err(err).Msg("Failed to set viewport")
 	}
 

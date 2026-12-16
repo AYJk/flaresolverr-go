@@ -50,7 +50,7 @@ func TestConfigValidate_PoolSizeBoundaries(t *testing.T) {
 		poolSize         int
 		expectedPoolSize int
 	}{
-		{"size_zero", 0, 3},
+		{"size_zero", 0, 0},
 		{"size_negative", -1, 3},
 		{"size_valid_min", 1, 1},
 		{"size_valid_default", 3, 3},

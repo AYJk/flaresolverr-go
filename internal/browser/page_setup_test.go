@@ -125,3 +125,20 @@ func TestPreparePage(t *testing.T) {
 		})
 	}
 }
+
+func TestPageSetupViewportDimensions(t *testing.T) {
+	w, h := (PageSetup{}).viewportDimensions()
+	if w != DefaultViewportWidth || h != DefaultViewportHeight {
+		t.Errorf("default viewport = %dx%d, want %dx%d", w, h, DefaultViewportWidth, DefaultViewportHeight)
+	}
+
+	w, h = (PageSetup{LowMemoryMode: true}).viewportDimensions()
+	if w != LowMemoryViewportWidth || h != LowMemoryViewportHeight {
+		t.Errorf("low-memory viewport = %dx%d, want %dx%d", w, h, LowMemoryViewportWidth, LowMemoryViewportHeight)
+	}
+
+	w, h = (PageSetup{LowMemoryMode: true, ViewportWidth: 1440, ViewportHeight: 900}).viewportDimensions()
+	if w != 1440 || h != 900 {
+		t.Errorf("explicit override viewport = %dx%d, want 1440x900", w, h)
+	}
+}

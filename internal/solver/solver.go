@@ -1094,6 +1094,7 @@ func (s *Solver) solveWithReconnect(ctx context.Context, _ *rod.Browser, opts *S
 		filteredEnv = append(filteredEnv, e)
 	}
 	cmd.Env = filteredEnv
+	browser.SetProcessGroup(cmd)
 
 	if err := cmd.Start(); err != nil {
 		return nil, fmt.Errorf("failed to launch clean Chrome: %w", err)
@@ -1108,15 +1109,15 @@ func (s *Solver) solveWithReconnect(ctx context.Context, _ *rod.Browser, opts *S
 
 	select {
 	case <-phase1Done:
-		// Kill Phase 1 Chrome
+		// Kill Phase 1 Chrome process group
 		if cmd.Process != nil {
-			_ = cmd.Process.Kill() // Best-effort cleanup during shutdown
-			_ = cmd.Wait()         // Best-effort cleanup during shutdown
+			browser.KillProcessGroup(cmd.Process.Pid)
+			_ = cmd.Wait() // Best-effort cleanup during shutdown
 		}
 	case <-ctx.Done():
 		if cmd.Process != nil {
-			_ = cmd.Process.Kill() // Best-effort cleanup on context cancellation
-			_ = cmd.Wait()         // Best-effort cleanup on context cancellation
+			browser.KillProcessGroup(cmd.Process.Pid)
+			_ = cmd.Wait() // Best-effort cleanup on context cancellation
 		}
 		return nil, ctx.Err()
 	}
@@ -1141,14 +1142,15 @@ func (s *Solver) solveWithReconnect(ctx context.Context, _ *rod.Browser, opts *S
 	cmd2 := exec.Command(browserPath, phase2Args...) //nolint:gosec // browserPath is validated by findBrowserBinary
 	cmd2.Stderr = nil
 	cmd2.Stdout = nil
+	browser.SetProcessGroup(cmd2)
 
 	if err := cmd2.Start(); err != nil {
 		return nil, fmt.Errorf("failed to launch Phase 2 Chrome: %w", err)
 	}
 	defer func() {
 		if cmd2.Process != nil {
-			_ = cmd2.Process.Kill() // Best-effort cleanup during shutdown
-			_ = cmd2.Wait()         // Best-effort cleanup during shutdown
+			browser.KillProcessGroup(cmd2.Process.Pid)
+			_ = cmd2.Wait() // Best-effort cleanup during shutdown
 		}
 	}()
 
@@ -1773,6 +1775,9 @@ func (s *Solver) solveLoop(ctx context.Context, page *rod.Page, sp solveParams) 
 			if s.waitForPostClearanceRedirect(ctx, page, url) {
 				return s.buildResult(ctx, page, sp)
 			}
+			// End the request cleanly if the natural redirect did not finish within
+			// the deadline so the caller can back off or rotate egress.
+			return nil, types.NewChallengeTimeoutError(url)
 		}
 
 		// Check for access denied — but only after giving the JS challenge
@@ -2057,39 +2062,54 @@ func (s *Solver) solveTurnstile(ctx context.Context, page *rod.Page, tabsTillVer
 	return nil
 }
 
-// waitForPostClearanceRedirect waits for a Cloudflare interstitial page to
-// finish redirecting to the real target page after a fresh cf_clearance cookie
-// is minted. If the interstitial has not redirected after 4s, it triggers a
-// direct navigation to url so the browser loads the target with the new cookie.
+// postClearanceGrace bounds how long a page may take to finish its natural
+// redirect over a slow proxy egress without forcing an early re-navigation.
+const postClearanceGrace = 150 * time.Second
+
+// waitForPostClearanceRedirect waits passively for an in-flight redirect to the
+// target page to complete naturally, bounded by the request context deadline.
+// It deliberately avoids calling page.Navigate early, which would abort the
+// pending redirect stream on high-latency proxy routes.
 func (s *Solver) waitForPostClearanceRedirect(ctx context.Context, page *rod.Page, targetURL string) bool {
-	navigated := false
-	deadline := time.Now().Add(12 * time.Second)
-	for time.Now().Before(deadline) {
+	deadline := time.Now().Add(postClearanceGrace)
+	if ctxDeadline, ok := ctx.Deadline(); ok {
+		if margin := ctxDeadline.Add(-3 * time.Second); margin.Before(deadline) {
+			deadline = margin
+		}
+	}
+	started := time.Now()
+	lastProgress := started
+	for {
 		if ctx.Err() != nil {
 			return false
 		}
 		title, err := s.getPageTitle(page)
 		if err == nil && title != "" && !titleHasChallenge(title, s.getSelectors().ChallengeTitles) {
 			_ = page.Timeout(3 * time.Second).WaitLoad()
-			log.Info().Str("title", title).Msg("Post-clearance redirect completed")
+			log.Info().
+				Str("title", title).
+				Dur("waited", time.Since(started)).
+				Msg("Post-clearance redirect completed")
 			return true
 		}
-		if !navigated && time.Until(deadline) <= 8*time.Second {
-			navigated = true
-			log.Info().Str("url", security.RedactURL(targetURL)).Msg("Interstitial did not auto-redirect after cf_clearance; navigating directly")
-			if navErr := page.Timeout(8 * time.Second).Navigate(targetURL); navErr != nil {
-				log.Debug().Err(navErr).Msg("Post-clearance direct navigate error")
-			} else {
-				_ = page.Timeout(5 * time.Second).WaitLoad()
-			}
-			continue
+		if !time.Now().Before(deadline) {
+			log.Warn().
+				Str("url", security.RedactURL(targetURL)).
+				Dur("waited", time.Since(started)).
+				Msg("Page did not complete redirect within deadline")
+			return false
 		}
-		if !sleepWithContext(ctx, 400*time.Millisecond) {
+		if time.Since(lastProgress) >= 15*time.Second {
+			lastProgress = time.Now()
+			log.Info().
+				Str("url", security.RedactURL(targetURL)).
+				Dur("waited", time.Since(started)).
+				Msg("Waiting for natural post-clearance redirect")
+		}
+		if !sleepWithContext(ctx, 500*time.Millisecond) {
 			return false
 		}
 	}
-	title, err := s.getPageTitle(page)
-	return err == nil && title != "" && !titleHasChallenge(title, s.getSelectors().ChallengeTitles)
 }
 
 func (s *Solver) solveTurnstileWait(ctx context.Context, page *rod.Page, onInterstitial bool, knownClearance map[string]struct{}) error {
@@ -3227,6 +3247,7 @@ func (s *Solver) pageSetup(opts *SolveOptions) browser.PageSetup {
 		UserAgent:       s.effectiveUserAgent(opts),
 		AcceptLanguages: browser.AcceptLanguages(opts.Language),
 		Timezone:        resolveTimezone(opts),
+		LowMemoryMode:   s.pool != nil && s.pool.LowMemoryMode(),
 	}
 }
 

@@ -24,7 +24,9 @@ const (
 	// sessionPageCloseTimeout bounds closing a session's page during teardown.
 	sessionPageCloseTimeout = 10 * time.Second
 	// sessionHostProbeTimeout bounds the liveness check of the session browser.
-	sessionHostProbeTimeout = 3 * time.Second
+	// Sized generously (10s) so transient CPU spikes on 1-2 vCPU hosts do not
+	// falsely declare an active sessionHost dead.
+	sessionHostProbeTimeout = 10 * time.Second
 )
 
 // Maximum number of concurrent page references allowed per session.
@@ -87,13 +89,28 @@ type Session struct {
 	// proxyAuthCleanup stops the proxy-authentication listener installed on the
 	// session page, if the session's proxy needs credentials.
 	proxyAuthCleanup func()
+
+	// activeCancel aborts an in-flight solve or /fetch operation when the
+	// session is destroyed so Destroy does not block until ErrSessionInUse.
+	activeCancelMu sync.Mutex
+	activeCancel   context.CancelFunc
 }
 
 // sessionHost is a browser process that hosts sessions as isolated browser
 // contexts. It is started with the first hosted session and closed with the last.
 type sessionHost struct {
-	browser  *rod.Browser
-	sessions int // guarded by Manager.hostMu
+	browser     *rod.Browser
+	sessions    int // guarded by Manager.hostMu
+	cleanupOnce sync.Once
+}
+
+func (h *sessionHost) cleanup(pool *browser.Pool) {
+	if h == nil || pool == nil || h.browser == nil {
+		return
+	}
+	h.cleanupOnce.Do(func() {
+		pool.CleanupBrowser(h.browser)
+	})
 }
 
 // Manager handles session lifecycle and cleanup.
@@ -123,6 +140,10 @@ func NewManager(cfg *config.Config, pool *browser.Pool) *Manager {
 		stopCh:   make(chan struct{}),
 	}
 
+	if pool != nil {
+		pool.SetMemoryPressureHook(m.handleMemoryPressure)
+	}
+
 	// Start cleanup routine with WaitGroup tracking for clean shutdown
 	m.wg.Add(1)
 	go func() {
@@ -150,26 +171,30 @@ func NewManager(cfg *config.Config, pool *browser.Pool) *Manager {
 // Each configure function runs on the new session before it becomes visible to
 // other goroutines, e.g. to mark the browser as owned by the session.
 func (m *Manager) Create(id string, brow *rod.Browser, ttl time.Duration, configure ...func(*Session)) (*Session, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-
-	// Check if session already exists
-	if _, exists := m.sessions[id]; exists {
-		return nil, types.ErrSessionAlreadyExists
+	if err := m.CheckAvailable(id); err != nil {
+		return nil, err
 	}
 
-	// Check max sessions limit
-	if len(m.sessions) >= m.config.MaxSessions {
-		return nil, types.ErrTooManySessions
-	}
-
-	// Create a new page for this session. The page must be created on the
-	// browser's own context: go-rod binds the page's event stream to the
-	// context it was created with, so a timeout context here would kill the
-	// session page's events when it expired.
+	// Create a new page for this session OUTSIDE m.mu.Lock() so a slow CDP
+	// round-trip never stalls concurrent session lookups or other lanes.
+	// The page must be created on the browser's own context: go-rod binds the
+	// page's event stream to the context it was created with, so a timeout
+	// context here would kill the session page's events when it expired.
 	page, err := brow.Page(proto.TargetCreateTarget{URL: "about:blank"})
 	if err != nil {
 		return nil, fmt.Errorf("failed to create session page: %w", err)
+	}
+
+	m.mu.Lock()
+	if _, exists := m.sessions[id]; exists {
+		m.mu.Unlock()
+		_ = page.Timeout(sessionPageCloseTimeout).Close()
+		return nil, types.ErrSessionAlreadyExists
+	}
+	if len(m.sessions) >= m.config.MaxSessions {
+		m.mu.Unlock()
+		_ = page.Timeout(sessionPageCloseTimeout).Close()
+		return nil, types.ErrTooManySessions
 	}
 
 	now := time.Now()
@@ -186,10 +211,12 @@ func (m *Manager) Create(id string, brow *rod.Browser, ttl time.Duration, config
 	}
 
 	m.sessions[id] = session
+	totalSessions := len(m.sessions)
+	m.mu.Unlock()
 
 	log.Info().
 		Str("session_id", id).
-		Int("total_sessions", len(m.sessions)).
+		Int("total_sessions", totalSessions).
 		Msg("Session created")
 
 	return session, nil
@@ -262,10 +289,13 @@ func (m *Manager) acquireHost(ctx context.Context) (*sessionHost, error) {
 	defer m.hostMu.Unlock()
 
 	if m.host != nil && !hostAlive(m.host.browser) {
-		// Its remaining sessions are unusable; they release it as they are
-		// destroyed or expire. New sessions go to a fresh browser.
-		log.Warn().Int("sessions", m.host.sessions).Msg("Session browser is not responding, starting a new one")
+		// Kill and clean up the unresponsive host browser process group and its
+		// temporary profile directory BEFORE spawning a replacement so two full
+		// Chromium trees never coexist in memory on low-RAM hosts.
+		deadHost := m.host
 		m.host = nil
+		log.Warn().Int("sessions", deadHost.sessions).Msg("Session browser is not responding; terminating old process before starting a new one")
+		deadHost.cleanup(m.pool)
 	}
 
 	if m.host == nil {
@@ -293,9 +323,57 @@ func (m *Manager) releaseHost(host *sessionHost) {
 	m.hostMu.Unlock()
 
 	if last {
-		m.pool.CleanupBrowser(host.browser) // slow I/O, outside the lock
+		host.cleanup(m.pool) // slow I/O, outside the lock; idempotent via sync.Once
 		log.Info().Msg("Session browser closed (no sessions left)")
 	}
+}
+
+// handleMemoryPressure recycles expired and idle hosted sessions when total
+// service memory exceeds MAX_MEMORY_MB (especially when BROWSER_POOL_SIZE=0
+// and the shared sessionHost owns all Chromium processes).
+func (m *Manager) handleMemoryPressure() int {
+	m.cleanupExpired()
+
+	m.mu.Lock()
+	var idleHosted []*Session
+	for id, sess := range m.sessions {
+		if sess.host == nil || sess.refCount.Load() > 0 {
+			continue
+		}
+		if !sess.closing.CompareAndSwap(false, true) {
+			continue
+		}
+		if sess.refCount.Load() > 0 {
+			sess.closing.Store(false)
+			continue
+		}
+		idleHosted = append(idleHosted, sess)
+		delete(m.sessions, id)
+	}
+	m.mu.Unlock()
+
+	for _, sess := range idleHosted {
+		sess.CancelActiveOp()
+		m.teardown(sess)
+	}
+
+	// Also reap an orphaned zero-session host if one was left behind.
+	m.hostMu.Lock()
+	var idleHost *sessionHost
+	if m.host != nil && m.host.sessions <= 0 {
+		idleHost = m.host
+		m.host = nil
+	}
+	m.hostMu.Unlock()
+	if idleHost != nil {
+		idleHost.cleanup(m.pool)
+		return len(idleHosted) + 1
+	}
+
+	if len(idleHosted) > 0 {
+		log.Warn().Int("evicted_sessions", len(idleHosted)).Msg("Evicted idle hosted sessions due to memory pressure")
+	}
+	return len(idleHosted)
 }
 
 // hostAlive reports whether the session browser still answers CDP calls.
@@ -354,6 +432,9 @@ func (m *Manager) Destroy(id string) error {
 		// Another Destroy, the TTL cleanup, or Close is already tearing it down
 		return types.ErrSessionInUse
 	}
+
+	// Cancel any in-flight solve or /fetch operation so references drain immediately.
+	session.CancelActiveOp()
 
 	// Wait for any in-flight page operations to complete (up to 5 seconds)
 	if !session.waitForReferences(5 * time.Second) {
@@ -588,6 +669,13 @@ func (m *Manager) Close() error {
 
 	// Wait for cleanup goroutine to finish
 	m.wg.Wait()
+	if m.pool != nil {
+		m.pool.SetMemoryPressureHook(nil)
+	}
+
+	for _, sess := range sessions {
+		sess.CancelActiveOp()
+	}
 
 	if len(sessions) == 0 {
 		log.Info().Msg("Session manager closed")
@@ -862,4 +950,24 @@ func (s *Session) SetProxyAuthCleanup(cleanup func()) {
 // session browser (as opposed to owning a dedicated browser).
 func (s *Session) Hosted() bool {
 	return s.host != nil
+}
+
+// SetActiveCancel registers (or clears when cancel is nil) the CancelFunc for
+// the request currently executing on this session so Destroy/Close can abort
+// stuck operations promptly instead of failing with ErrSessionInUse.
+func (s *Session) SetActiveCancel(cancel context.CancelFunc) {
+	s.activeCancelMu.Lock()
+	s.activeCancel = cancel
+	s.activeCancelMu.Unlock()
+}
+
+// CancelActiveOp aborts any active operation registered via SetActiveCancel.
+func (s *Session) CancelActiveOp() {
+	s.activeCancelMu.Lock()
+	cancel := s.activeCancel
+	s.activeCancel = nil
+	s.activeCancelMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
 }

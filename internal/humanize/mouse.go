@@ -114,6 +114,9 @@ func (m *Mouse) MoveTo(ctx context.Context, x, y float64) error {
 // Click performs a humanized click at the target coordinates.
 // Includes movement to target, pre-click hover, click, and post-click dwell.
 func (m *Mouse) Click(ctx context.Context, x, y float64) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	// Add random offset within click radius for natural variation
 	offsetX := (rand.Float64()*2 - 1) * m.config.ClickOffsetRadius
 	offsetY := (rand.Float64()*2 - 1) * m.config.ClickOffsetRadius
@@ -153,6 +156,9 @@ func (m *Mouse) Click(ctx context.Context, x, y float64) error {
 // ClickElement performs a humanized click on the center of a DOM element.
 // Returns error if element cannot be found or clicked.
 func (m *Mouse) ClickElement(ctx context.Context, element *rod.Element) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	// Get element shape/bounds
 	shape, err := element.Shape()
 	if err != nil {
@@ -174,6 +180,9 @@ func (m *Mouse) ClickElement(ctx context.Context, element *rod.Element) error {
 // ClickWithinBounds clicks at a random position within the given bounds.
 // This is useful for clicking checkboxes or buttons where exact position doesn't matter.
 func (m *Mouse) ClickWithinBounds(ctx context.Context, bounds *proto.DOMRect) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	// Calculate a random position within the bounds
 	// Avoid edges by using 20%-80% of the area
 	marginX := bounds.Width * 0.2

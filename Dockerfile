@@ -25,63 +25,41 @@ RUN CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH:-amd64} go build \
     -o /flaresolverr \
     ./cmd/flaresolverr
 
-# Final stage
-# Alpine 3.23 ships Chromium 149. Do not move to 3.24 without re-testing: its
-# Chromium 152 package never finishes loading some pages (bot.sannysoft.com is
-# one), also when started by hand with no flags from this project. A browser
-# upgrade changes the fingerprint, so re-run the probe suite before any bump.
-FROM alpine:3.23
+# Final stage - official Debian Bookworm Chromium runtime with dumb-init reaper
+FROM debian:bookworm-slim
 
-# Install Chromium, xvfb, and required dependencies
-# mesa-* packages provide OpenGL/WebGL software rendering via SwiftShader/llvmpipe
-RUN apk add --no-cache \
-    chromium \
-    chromium-chromedriver \
-    nss \
-    freetype \
-    harfbuzz \
+RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
-    ttf-freefont \
-    font-noto \
-    font-noto-cjk \
+    chromium \
     dumb-init \
-    xvfb \
-    xvfb-run \
-    mesa-gl \
-    mesa-gles \
-    mesa-dri-gallium \
-    mesa-egl \
-    mesa-gbm \
-    libxcomposite \
-    libxdamage \
-    libxrandr \
-    libxi \
-    libxtst \
-    libxscrnsaver \
-    alsa-lib \
-    at-spi2-core \
-    cups-libs \
-    libdrm \
-    libxkbcommon
+    fonts-liberation \
+    fonts-noto-cjk \
+    fonts-noto-core \
+    libasound2 \
+    libatk-bridge2.0-0 \
+    libcups2 \
+    libdrm2 \
+    libegl-mesa0 \
+    libgbm1 \
+    libgl1-mesa-dri \
+    libnss3 \
+    libxcomposite1 \
+    libxdamage1 \
+    libxkbcommon0 \
+    libxrandr2 \
+    libxss1 \
+    libxtst6 \
+    wget \
+    xauth \
+    xvfb && \
+    rm -rf /var/lib/apt/lists/*
 
-# Optional packages that may not exist on all architectures. Kept in a separate
-# RUN, installed one at a time: a trailing `|| true` on the required install
-# above would also hide a missing chromium, and a single `apk add` of the whole
-# list installs nothing if any one package is unavailable.
-RUN for pkg in chromium-swiftshader mesa-vulkan-swrast libva libva-glx; do \
-        if apk add --no-cache "$pkg" >/dev/null 2>&1; then \
-            echo "optional package installed: $pkg"; \
-        else \
-            echo "WARNING: optional package unavailable on this architecture, skipped: $pkg"; \
-        fi; \
-    done
-
-# Fail the build if the browser this image exists to run cannot start
-RUN chromium-browser --version
+# Fail the build if the system Chromium binary cannot start
+RUN /usr/bin/chromium --version
 
 # Create non-root user
-RUN addgroup -g 1000 flaresolverr && \
-    adduser -D -u 1000 -G flaresolverr flaresolverr
+RUN groupadd -g 1000 flaresolverr && \
+    useradd -m -u 1000 -g flaresolverr -s /bin/sh flaresolverr
 
 # Copy binary from builder
 COPY --from=builder /flaresolverr /usr/local/bin/flaresolverr
@@ -90,8 +68,8 @@ COPY --from=builder /flaresolverr /usr/local/bin/flaresolverr
 COPY docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
 RUN chmod +x /usr/local/bin/docker-entrypoint.sh
 
-# Set Chrome binary path
-ENV BROWSER_PATH=/usr/bin/chromium-browser
+# Set system Debian Chromium binary path
+ENV BROWSER_PATH=/usr/bin/chromium
 
 # Server settings
 ENV HOST=0.0.0.0 \
@@ -99,7 +77,7 @@ ENV HOST=0.0.0.0 \
 
 # Browser settings - HEADLESS=false uses xvfb for virtual display
 ENV HEADLESS=false \
-    BROWSER_POOL_SIZE=3 \
+    BROWSER_POOL_SIZE=0 \
     BROWSER_POOL_TIMEOUT=30s \
     MAX_MEMORY_MB=4096
 
@@ -123,22 +101,17 @@ ENV RATE_LIMIT_ENABLED=true \
 # Display settings for xvfb
 ENV DISPLAY=:99
 
-# WebGL/SwiftShader settings
-# Force software rendering via SwiftShader for consistent WebGL support
+# WebGL/Mesa software settings when GPU compositing is enabled
 ENV LIBGL_ALWAYS_SOFTWARE=1 \
     GALLIUM_DRIVER=llvmpipe \
-    LP_NUM_THREADS=4
+    LP_NUM_THREADS=2
 
 # Create directories and set permissions
 RUN mkdir -p /home/flaresolverr/.cache /tmp/.X11-unix /tmp/rod && \
     chown -R flaresolverr:flaresolverr /home/flaresolverr /tmp/rod && \
     chmod 1777 /tmp/.X11-unix
 
-# Declare /tmp/rod as an anonymous mount point so Rod's Chromium user-data dirs
-# never accumulate in the container's writable layer (GitHub issue #6). With
-# this directive, `docker run` without --tmpfs/-v still creates an ephemeral
-# anonymous volume that is reclaimed by `docker rm -v` instead of bloating
-# docker.img. Bind-mount it or use --tmpfs for explicit control.
+# Ephemeral mount point for Rod user-data directories
 VOLUME ["/tmp/rod"]
 
 # Switch to non-root user
@@ -147,12 +120,10 @@ USER flaresolverr
 # Expose ports (main API and metrics)
 EXPOSE 8191 8192
 
-# Health check. 127.0.0.1 rather than localhost: busybox wget uses the first
-# address it resolves, and that can be ::1 while the server listens on IPv4.
-# Shell form so PORT is read at run time.
+# Health check against IPv4 loopback
 HEALTHCHECK --interval=30s --timeout=10s --start-period=60s --retries=3 \
     CMD wget -q -T 5 --spider "http://127.0.0.1:${PORT:-8191}/health" || exit 1
 
-# Use dumb-init to handle signals properly
+# Use dumb-init as PID 1 to reap orphaned Chromium subprocesses and forward signals
 ENTRYPOINT ["/usr/bin/dumb-init", "--"]
 CMD ["/usr/local/bin/docker-entrypoint.sh"]

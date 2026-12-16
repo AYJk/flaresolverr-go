@@ -1025,7 +1025,13 @@ func (h *Handler) handleRequest(w http.ResponseWriter, ctx context.Context, req 
 			return
 		}
 		defer releasePage()
-		result, solveErr = h.solver.SolveWithPage(ctx, page, opts)
+		opCtx, cancelOp := context.WithCancel(ctx)
+		sess.SetActiveCancel(cancelOp)
+		defer func() {
+			sess.SetActiveCancel(nil)
+			cancelOp()
+		}()
+		result, solveErr = h.solver.SolveWithPage(opCtx, page, opts)
 	} else {
 		result, solveErr = h.solver.Solve(ctx, opts)
 	}

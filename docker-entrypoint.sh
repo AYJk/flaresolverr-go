@@ -32,7 +32,16 @@ rm -f "$X_LOCK" "$X_SOCKET"
 #   -screen 0 creates a virtual screen (default 1920x1080x24; override via XVFB_RESOLUTION)
 #   -ac disables access control (the socket is only reachable in the container)
 #   -nolisten tcp keeps the X server off the network
-XVFB_RESOLUTION="${XVFB_RESOLUTION:-1920x1080x24}"
+if [ -z "${XVFB_RESOLUTION:-}" ]; then
+    case "${LOW_MEMORY_MODE:-}" in
+        true|TRUE|True|1)
+            XVFB_RESOLUTION="1280x720x24"
+            ;;
+        *)
+            XVFB_RESOLUTION="1920x1080x24"
+            ;;
+    esac
+fi
 (
     stopping=""
     trap 'stopping=1' TERM INT

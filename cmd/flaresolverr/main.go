@@ -69,6 +69,11 @@ func run() int {
 	// Print banner
 	printBanner()
 
+	// Register as a child subreaper on Linux so orphaned Chromium grandchildren
+	// are reaped cleanly even when running outside dumb-init.
+	stopReaper := startChildSubreaper()
+	defer stopReaper()
+
 	// Claim the listen address before launching any browser. A port that is
 	// already in use is the most common startup failure, and it must be found
 	// while there is nothing to clean up yet.

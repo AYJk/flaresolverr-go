@@ -101,6 +101,10 @@ type Pool struct {
 
 	// Statistics for monitoring
 	stats PoolStats
+
+	// Optional hook invoked during memory-pressure recycles (e.g. sessionHost).
+	memoryPressureMu sync.Mutex
+	onMemoryPressure func() int
 }
 
 // entryState describes where a pooled browser currently is.
@@ -170,6 +174,20 @@ func (p *Pool) DefaultProxyURL() string {
 	return p.config.ProxyURL
 }
 
+// LowMemoryMode reports whether LOW_MEMORY_MODE is enabled on this pool.
+func (p *Pool) LowMemoryMode() bool {
+	return p.config != nil && p.config.LowMemoryMode
+}
+
+// SetMemoryPressureHook registers an optional callback invoked when memory
+// usage exceeds MAX_MEMORY_MB (used by the session manager to recycle hosted
+// session browsers even when BROWSER_POOL_SIZE=0).
+func (p *Pool) SetMemoryPressureHook(fn func() int) {
+	p.memoryPressureMu.Lock()
+	p.onMemoryPressure = fn
+	p.memoryPressureMu.Unlock()
+}
+
 // RecycleBrowser marks a checked-out pooled browser for replacement. The
 // recycle happens when the holder calls Release, never while the browser is
 // still in use. Browsers the pool does not own (SpawnWithProxy,
@@ -237,6 +255,8 @@ func newPool(cfg *config.Config, guardOptions guardproxy.Options) (*Pool, error)
 		memoryLimitMB: resolveMemoryLimit(cfg.MaxMemoryMB),
 		launchTimeout: browserLaunchTimeout,
 	}
+
+	cleanStaleTempDirs()
 
 	if cfg.EgressGuard {
 		if err := pool.startEgressGuard(guardOptions); err != nil {
@@ -442,7 +462,7 @@ func (p *Pool) createLauncher(proxyURL string) *launcher.Launcher {
 	// process, so its render params (sitekey/action/cData/chlPageData) can no
 	// longer be captured via auto-attach. See internal/captcha/oopif.go and
 	// docs/INVESTIGATION-issue-11-oopif-probes.md.
-	disabledFeatures := "Translate,TranslateUI,BlinkGenPropertyTrees,WebRtcHideLocalIpsWithMdns,SpareRendererForSitePerProcess,OptimizationGuideOnDeviceModel,OptimizationGuideModelDownloading,OptimizationHints,OptimizationHintsFetching"
+	disabledFeatures := "TopChromeWebUI,Webium,SpareRendererForSitePerProcess,Translate,TranslateUI,OptimizationHints,OptimizationHintsFetching,OptimizationGuideOnDeviceModel,OptimizationGuideModelDownloading,MediaRouter,CalculateNativeWinOcclusion,BlinkGenPropertyTrees,WebRtcHideLocalIpsWithMdns"
 	l = l.Set("disable-features", disabledFeatures)
 
 	// 4. Enable network service features (normal browser behavior)
@@ -509,7 +529,8 @@ func (p *Pool) createLauncher(proxyURL string) *launcher.Launcher {
 	// Memory limits for container environment
 	jsMaxOldSpace := "--max-old-space-size=256"
 	if p.config.LowMemoryMode {
-		jsMaxOldSpace = "--max-old-space-size=192"
+		jsMaxOldSpace = "--max-old-space-size=128"
+		l = l.Set("renderer-process-limit", "6")
 	}
 	l = l.Set("js-flags", jsMaxOldSpace).
 		Set("disk-cache-size", "1").
@@ -659,7 +680,9 @@ func (p *Pool) launchAndConnect(ctx context.Context, l *launcher.Launcher) (*rod
 // discardLauncher kills the process started by l (if any) and removes its
 // user-data dir. Used when a launch did not produce a usable browser.
 func (p *Pool) discardLauncher(l *launcher.Launcher) {
+	pid := l.PID()
 	l.Kill() // no-op if the process never started
+	KillProcessGroup(pid)
 	if dir := l.Get(flags.UserDataDir); dir != "" {
 		if err := os.RemoveAll(dir); err != nil {
 			log.Warn().Err(err).Str("dir", dir).Msg("Failed to remove browser user-data dir")
@@ -1168,6 +1191,7 @@ func (p *Pool) CleanupBrowser(browser *rod.Browser) {
 // dir. go-rod's Launcher.Cleanup waits for exit without ever killing, so a
 // process that ignores the close request is killed after browserExitGrace.
 func (p *Pool) reapLauncher(l *launcher.Launcher) {
+	pid := l.PID()
 	exited := make(chan struct{})
 	p.closeWg.Add(1)
 	go func() {
@@ -1178,20 +1202,23 @@ func (p *Pool) reapLauncher(l *launcher.Launcher) {
 
 	select {
 	case <-exited:
+		KillProcessGroup(pid)
 		return
 	case <-time.After(browserExitGrace):
 	}
 
-	log.Warn().Int("pid", l.PID()).Msg("Browser process did not exit after close, killing it")
+	log.Warn().Int("pid", pid).Msg("Browser process did not exit after close, killing it")
 	l.Kill()
+	KillProcessGroup(pid)
 
 	select {
 	case <-exited:
 	case <-time.After(browserKillGrace):
+		KillProcessGroup(pid)
 		leaked := p.leakedGoroutines.Add(1)
 		p.stats.Errors.Add(1)
 		log.Error().
-			Int("pid", l.PID()).
+			Int("pid", pid).
 			Int32("leaked_count", leaked).
 			Msg("Browser process still running after kill - cleanup goroutine leaked")
 	}
@@ -1252,11 +1279,23 @@ func (p *Pool) healthCheckRoutine() {
 	}
 }
 
-// recycleAll recycles all browsers in the pool.
-// This is used when memory pressure is detected.
+// recycleAll recycles all browsers in the pool and notifies any registered
+// session host memory-pressure handler (covering BROWSER_POOL_SIZE=0 setups).
 func (p *Pool) recycleAll() {
 	started := p.recycleWhere(func(*browserEntry) bool { return true })
-	log.Info().Int("count", started).Msg("Recycling browsers due to memory pressure")
+
+	p.memoryPressureMu.Lock()
+	hook := p.onMemoryPressure
+	p.memoryPressureMu.Unlock()
+
+	sessionRecycled := 0
+	if hook != nil {
+		sessionRecycled = hook()
+	}
+	log.Info().
+		Int("count", started).
+		Int("session_recycled", sessionRecycled).
+		Msg("Recycling browsers due to memory pressure")
 }
 
 // recycleWhere recycles every slot for which shouldRecycle returns true and
