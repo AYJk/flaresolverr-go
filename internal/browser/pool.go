@@ -462,7 +462,7 @@ func (p *Pool) createLauncher(proxyURL string) *launcher.Launcher {
 	// process, so its render params (sitekey/action/cData/chlPageData) can no
 	// longer be captured via auto-attach. See internal/captcha/oopif.go and
 	// docs/INVESTIGATION-issue-11-oopif-probes.md.
-	disabledFeatures := "TopChromeWebUI,Webium,SpareRendererForSitePerProcess,Translate,TranslateUI,OptimizationHints,OptimizationHintsFetching,OptimizationGuideOnDeviceModel,OptimizationGuideModelDownloading,MediaRouter,CalculateNativeWinOcclusion,BlinkGenPropertyTrees,WebRtcHideLocalIpsWithMdns"
+	disabledFeatures := "WebUIOmniboxPopup,WebUIOmniboxAimPopup,WebUIOmniboxFullPopup,PreloadTopChromeWebUI,PreloadTopChromeWebUILessNavigations,WebUIToolbar,WebUIReloadButton,InitialWebUI,TopChromeWebUI,Webium,SpareRendererForSitePerProcess,Translate,TranslateUI,OptimizationHints,OptimizationHintsFetching,OptimizationGuideOnDeviceModel,OptimizationGuideModelDownloading,MediaRouter,CalculateNativeWinOcclusion,BlinkGenPropertyTrees,WebRtcHideLocalIpsWithMdns"
 	l = l.Set("disable-features", disabledFeatures)
 
 	// 4. Enable network service features (normal browser behavior)

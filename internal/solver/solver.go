@@ -125,13 +125,14 @@ type SolveOptions struct {
 
 // Solver handles Cloudflare challenge resolution.
 type Solver struct {
-	pool             *browser.Pool
-	userAgent        string
-	solverChain      *captcha.SolverChain // External CAPTCHA solver fallback
-	selectorsManager *selectors.Manager   // Hot-reload capable selectors manager
-	statsManager     StatsManager         // Domain stats for method tracking (optional)
-	clearanceCache   *ClearanceCache      // cf_clearance reuse cache (optional)
-	egressPool       *EgressPool          // sticky clean-egress proxy pool (optional)
+	pool              *browser.Pool
+	userAgent         string
+	solverChain       *captcha.SolverChain // External CAPTCHA solver fallback
+	selectorsManager  *selectors.Manager   // Hot-reload capable selectors manager
+	statsManager      StatsManager         // Domain stats for method tracking (optional)
+	clearanceCache    *ClearanceCache      // cf_clearance reuse cache (optional)
+	egressPool        *EgressPool          // sticky clean-egress proxy pool (optional)
+	noChallengeBypass bool                 // fail fast on challenges without solving/clicking
 }
 
 // StatsManager interface for domain statistics tracking.
@@ -208,6 +209,12 @@ func (s *Solver) SetClearanceCache(c *ClearanceCache) {
 // SetEgressPool enables sticky clean egress (Layer-1 of the clean-egress path).
 func (s *Solver) SetEgressPool(p *EgressPool) {
 	s.egressPool = p
+}
+
+// SetNoChallengeBypass disables all interactive Turnstile/CAPTCHA clicking and
+// CDP reconnect bypass attempts, failing fast with http_challenge when gated.
+func (s *Solver) SetNoChallengeBypass(enabled bool) {
+	s.noChallengeBypass = enabled
 }
 
 // getSelectors returns the current selectors, using the manager if available.
@@ -802,7 +809,7 @@ func (s *Solver) Solve(ctx context.Context, opts *SolveOptions) (result *Result,
 		// and the caller is still there, try the disconnect/reconnect approach.
 		// This launches a clean Chrome without CDP so Cloudflare can't detect
 		// it, lets Chrome handle the challenge naturally, then reconnects to extract results.
-		if (errors.Is(err, types.ErrChallengeTimeout) || errors.Is(err, errEarlyBypass)) && ctx.Err() == nil {
+		if !s.noChallengeBypass && (errors.Is(err, types.ErrChallengeTimeout) || errors.Is(err, errEarlyBypass)) && ctx.Err() == nil {
 			log.Info().Msg("Normal solve did not clear the challenge, attempting CDP disconnect/reconnect bypass")
 
 			// The bypass runs after the request's own timeout, so it gets a
@@ -1759,6 +1766,21 @@ func (s *Solver) solveLoop(ctx context.Context, page *rod.Page, sp solveParams) 
 		if !challengeInTitle && challengeSelector == "" {
 			log.Info().Str("title", title).Msg("Challenge solved or no challenge present")
 			return s.buildResult(ctx, page, sp)
+		}
+
+		if s.noChallengeBypass {
+			if attempt >= 2 {
+				log.Warn().
+					Str("url", security.RedactURL(url)).
+					Str("title", title).
+					Str("selector", challengeSelector).
+					Msg("Challenge detected with NO_CHALLENGE_BYPASS=true; failing fast with http_challenge")
+				return nil, fmt.Errorf("http_challenge: challenge detected on %s", security.RedactURL(url))
+			}
+			if !sleepWithContext(ctx, time.Second) {
+				return nil, types.NewChallengeTimeoutError(url)
+			}
+			continue
 		}
 
 		// For invisible Turnstile: a cf_clearance cookie means the challenge is

@@ -202,6 +202,7 @@ func NewWithSelectors(pool *browser.Pool, sessions *session.Manager, cfg *config
 
 	// Create solver with selectors manager
 	solverInstance := solver.NewWithSelectors(pool, userAgent, selectorsManager)
+	solverInstance.SetNoChallengeBypass(cfg.NoChallengeBypass)
 
 	// Wire up stats manager to solver for Turnstile method tracking
 	// This enables per-domain learning of which solving methods work best

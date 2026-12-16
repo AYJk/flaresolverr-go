@@ -56,6 +56,10 @@ type Config struct {
 	// LowMemoryMode trades software Vulkan/1080p compositing for lower RAM
 	// usage on constrained hosts (LOW_MEMORY_MODE).
 	LowMemoryMode bool
+	// NoChallengeBypass disables all interactive Turnstile/CAPTCHA solving and
+	// reconnect bypass attempts, failing fast with http_challenge so callers
+	// back off or switch egress compliantly (NO_CHALLENGE_BYPASS).
+	NoChallengeBypass bool
 
 	// Pool settings - CRITICAL for memory efficiency
 	BrowserPoolSize    int
@@ -178,10 +182,11 @@ func Load() *Config {
 		Port: getEnvInt("PORT", 8191),
 
 		// Browser
-		Headless:       getEnvBool("HEADLESS", true),
-		BrowserPath:    getEnvString("BROWSER_PATH", ""),
-		BrowserSandbox: getEnvBool("BROWSER_SANDBOX", false),
-		LowMemoryMode:  getEnvBool("LOW_MEMORY_MODE", false),
+		Headless:          getEnvBool("HEADLESS", true),
+		BrowserPath:       getEnvString("BROWSER_PATH", ""),
+		BrowserSandbox:    getEnvBool("BROWSER_SANDBOX", false),
+		LowMemoryMode:     getEnvBool("LOW_MEMORY_MODE", false),
+		NoChallengeBypass: getEnvBool("NO_CHALLENGE_BYPASS", false),
 
 		// Pool - These defaults are tuned for memory efficiency
 		BrowserPoolSize:    getEnvInt("BROWSER_POOL_SIZE", 3),
