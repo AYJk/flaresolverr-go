@@ -2094,10 +2094,15 @@ func (s *Solver) solveTurnstile(ctx context.Context, page *rod.Page, tabsTillVer
 
 	// Get method order based on past success for this domain
 	methods := s.getTurnstileMethodOrder(domain)
-	if onInterstitial && os.Getenv("EXP_NO_MOUSE") == "1" {
-		// EXP_NO_MOUSE: CDP-dispatched mouse events can be detected as
-		// automation ("CDP mouse leak"). Keyboard activation and passive
-		// waiting are the same input path the stock chromedriver control uses.
+	if onInterstitial {
+		// Full-page interstitial: keyboard activation and passive waiting are
+		// the same input path the stock chromedriver control uses. CDP-dispatched
+		// mouse events (widget/iframe/shadow/positional) can be detected as
+		// automation. The EXP_NO_MOUSE switch is no longer needed here — the
+		// default interstitial path is keyboard-only.
+		methods = []string{"wait", "keyboard"}
+	} else if os.Getenv("EXP_NO_MOUSE") == "1" {
+		// EXP_NO_MOUSE on a non-interstitial page: also restrict to keyboard.
 		methods = []string{"wait", "keyboard"}
 	}
 
@@ -2726,6 +2731,10 @@ func (s *Solver) solveTurnstileKeyboard(ctx context.Context, page *rod.Page, tab
 			tabCount = 1
 		}
 		activateKey = input.Space
+		// Reset focus before each attempt: after a failed Space/Enter the
+		// Turnstile iframe may have stolen focus, so the next Tab+Space would
+		// start from the wrong element. Mirrors Python _get_turnstile_token.
+		resetTurnstileFocus(page)
 		if !sleepWithContext(ctx, 5*time.Second) {
 			return fmt.Errorf("context canceled during Turnstile solve")
 		}
@@ -2793,6 +2802,36 @@ func (s *Solver) solveTurnstileKeyboard(ctx context.Context, page *rod.Page, tab
 	}
 
 	return nil
+}
+
+// resetTurnstileFocus injects a transparent helper button at the top of the
+// page and focuses it. This mirrors Python FlareSolverr's _get_turnstile_token
+// focus reset: after a failed Space/Enter activation the Turnstile iframe may
+// have stolen focus; resetting it before the next Tab+Space attempt gives the
+// keyboard navigation a clean starting point.
+func resetTurnstileFocus(page *rod.Page) {
+	const focusHelperJS = `(() => {
+  try {
+    let old = document.getElementById('__fsr_focus_helper');
+    if (old) old.remove();
+    let el = document.createElement('button');
+    el.id = '__fsr_focus_helper';
+    el.style.position = 'fixed';
+    el.style.top = '0';
+    el.style.left = '0';
+    el.style.width = '1px';
+    el.style.height = '1px';
+    el.style.opacity = '0.01';
+    el.style.pointerEvents = 'none';
+    el.style.border = 'none';
+    el.style.background = 'transparent';
+    document.body.prepend(el);
+    el.focus();
+  } catch (e) {}
+})();`
+	if _, err := page.Evaluate(rod.Eval("() => " + focusHelperJS)); err != nil {
+		log.Debug().Err(err).Msg("Focus helper reset failed")
+	}
 }
 
 // solveTurnstileClick attempts to directly click the Turnstile checkbox in iframe.
