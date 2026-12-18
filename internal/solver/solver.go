@@ -1797,8 +1797,9 @@ func (s *Solver) solveLoop(ctx context.Context, page *rod.Page, sp solveParams) 
 			if s.waitForPostClearanceRedirect(ctx, page, url) {
 				return s.buildResult(ctx, page, sp)
 			}
-			// End the request cleanly if the natural redirect did not finish within
-			// the deadline so the caller can back off or rotate egress.
+			// The interstitial held a fresh clearance but never moved on. Clicking
+			// the widget again would only restart the same cycle, so end the
+			// request here and let the caller rotate egress.
 			return nil, types.NewChallengeTimeoutError(url)
 		}
 
@@ -2047,7 +2048,7 @@ func (s *Solver) solveTurnstile(ctx context.Context, page *rod.Page, tabsTillVer
 		case "shadow":
 			err = s.solveTurnstileShadow(ctx, page)
 		case "keyboard":
-			err = s.solveTurnstileKeyboard(ctx, page, tabsTillVerify)
+			err = s.solveTurnstileKeyboard(ctx, page, tabsTillVerify, onInterstitial)
 		case "widget":
 			err = s.solveTurnstileWidget(ctx, page)
 		case "iframe":
@@ -2084,16 +2085,21 @@ func (s *Solver) solveTurnstile(ctx context.Context, page *rod.Page, tabsTillVer
 	return nil
 }
 
-// postClearanceGrace bounds how long a page may take to finish its natural
-// redirect over a slow proxy egress without forcing an early re-navigation.
+// postClearanceGrace bounds how long a full-page interstitial may take to
+// redirect after a fresh cf_clearance is minted. Cloudflare's own redirect can
+// take well over a minute on a slow proxy egress (measured ~80s through a
+// subscription HTTP proxy). Navigating to the target before that redirect
+// restarts the challenge, so this loop only waits and polls the title.
 const postClearanceGrace = 150 * time.Second
 
-// waitForPostClearanceRedirect waits passively for an in-flight redirect to the
-// target page to complete naturally, bounded by the request context deadline.
-// It deliberately avoids calling page.Navigate early, which would abort the
-// pending redirect stream on high-latency proxy routes.
+// waitForPostClearanceRedirect waits for a Cloudflare interstitial page to
+// finish redirecting to the real target page after a fresh cf_clearance cookie
+// is minted. It deliberately does not navigate: an early navigation restarts
+// the challenge and never lets Cloudflare's own post-challenge redirect finish.
 func (s *Solver) waitForPostClearanceRedirect(ctx context.Context, page *rod.Page, targetURL string) bool {
 	deadline := time.Now().Add(postClearanceGrace)
+	// Leave the caller enough time to build the result before the request
+	// deadline fires.
 	if ctxDeadline, ok := ctx.Deadline(); ok {
 		if margin := ctxDeadline.Add(-3 * time.Second); margin.Before(deadline) {
 			deadline = margin
@@ -2118,15 +2124,14 @@ func (s *Solver) waitForPostClearanceRedirect(ctx context.Context, page *rod.Pag
 			log.Warn().
 				Str("url", security.RedactURL(targetURL)).
 				Dur("waited", time.Since(started)).
-				Msg("Page did not complete redirect within deadline")
+				Msg("Interstitial did not redirect after cf_clearance")
 			return false
 		}
 		if time.Since(lastProgress) >= 15*time.Second {
 			lastProgress = time.Now()
 			log.Info().
-				Str("url", security.RedactURL(targetURL)).
 				Dur("waited", time.Since(started)).
-				Msg("Waiting for natural post-clearance redirect")
+				Msg("Waiting for post-clearance redirect")
 		}
 		if !sleepWithContext(ctx, 500*time.Millisecond) {
 			return false
@@ -2134,13 +2139,33 @@ func (s *Solver) waitForPostClearanceRedirect(ctx context.Context, page *rod.Pag
 	}
 }
 
+// interstitialPassiveWait bounds the passive-only phase on a full-page
+// Cloudflare interstitial. Managed challenges validate the browser passively
+// and can take well over a minute on a slow proxy egress (measured ~90s); any
+// click before that finishes mints a clearance whose redirect never completes.
+// The click methods stay available afterwards for true interactive widgets.
+const interstitialPassiveWait = 20 * time.Second
+
 func (s *Solver) solveTurnstileWait(ctx context.Context, page *rod.Page, onInterstitial bool, knownClearance map[string]struct{}) error {
-	log.Debug().Msg("Trying passive wait for invisible Turnstile auto-solve")
+	log.Debug().Bool("interstitial", onInterstitial).Msg("Trying passive wait for Turnstile auto-solve")
 
-	// Bound passive wait to ~10-13s so interactive Turnstile reaches click methods quickly
-	const maxWaitIterations = 3
+	// Bound passive wait to ~10-13s so interactive Turnstile reaches click methods quickly,
+	// unless this is a full-page interstitial: then wait for Cloudflare's own validation.
+	maxIterations := 3
+	deadline := time.Time{}
+	if onInterstitial {
+		maxIterations = 0 // no iteration cap: bounded by the context and deadline
+		deadline = time.Now().Add(interstitialPassiveWait)
+		if ctxDeadline, ok := ctx.Deadline(); ok {
+			if margin := ctxDeadline.Add(-5 * time.Second); margin.Before(deadline) {
+				deadline = margin
+			}
+		}
+	}
+	started := time.Now()
+	lastProgress := started
 
-	for i := 0; i < maxWaitIterations; i++ {
+	for i := 0; maxIterations == 0 || i < maxIterations; i++ {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
@@ -2153,6 +2178,7 @@ func (s *Solver) solveTurnstileWait(ctx context.Context, page *rod.Page, onInter
 		if s.clearanceProvesSolved(page, onInterstitial, knownClearance) {
 			log.Info().
 				Int("iteration", i+1).
+				Dur("waited", time.Since(started)).
 				Msg("cf_clearance cookie appeared - Turnstile auto-solved during passive wait")
 			return nil
 		}
@@ -2161,21 +2187,51 @@ func (s *Solver) solveTurnstileWait(ctx context.Context, page *rod.Page, onInter
 		if s.isTurnstileSolvedFor(page, onInterstitial, knownClearance) {
 			log.Info().
 				Int("iteration", i+1).
+				Dur("waited", time.Since(started)).
 				Msg("Turnstile success indicators detected during passive wait")
 			return nil
 		}
 
+		// The interstitial may have redirected to the target without a clearance
+		// visible on this page; the outer loop re-checks the title either way.
+		if onInterstitial {
+			if title, err := s.getPageTitle(page); err == nil && title != "" &&
+				!titleHasChallenge(title, s.getSelectors().ChallengeTitles) {
+				log.Info().
+					Str("title", title).
+					Dur("waited", time.Since(started)).
+					Msg("Interstitial navigated during passive wait")
+				return nil
+			}
+		}
+
 		// Check if Turnstile widget disappeared (page redirected after success)
-		if !hasAnySelector(page, s.getSelectors().TurnstileWidgetSelectors) {
+		if !onInterstitial && !hasAnySelector(page, s.getSelectors().TurnstileWidgetSelectors) {
 			log.Debug().
 				Int("iteration", i+1).
 				Msg("Turnstile widget disappeared during wait")
 			return nil
 		}
 
+		if onInterstitial {
+			if !time.Now().Before(deadline) {
+				log.Warn().
+					Dur("waited", time.Since(started)).
+					Msg("Interstitial passive wait expired; falling back to interactive methods")
+				return nil
+			}
+			if time.Since(lastProgress) >= 15*time.Second {
+				lastProgress = time.Now()
+				log.Info().
+					Dur("waited", time.Since(started)).
+					Msg("Waiting for passive Turnstile validation")
+			}
+			continue
+		}
+
 		log.Debug().
 			Int("iteration", i+1).
-			Int("max", maxWaitIterations).
+			Int("max", maxIterations).
 			Msg("Turnstile still present, continuing wait")
 	}
 
@@ -2570,14 +2626,27 @@ func (s *Solver) solveTurnstileWidget(ctx context.Context, page *rod.Page) error
 // Parameters:
 //   - ctx: Context for cancellation
 //   - tabsTillVerify: Number of Tab presses to reach the Turnstile checkbox (0 uses default of 6)
-func (s *Solver) solveTurnstileKeyboard(ctx context.Context, page *rod.Page, tabsTillVerify int) error {
-	// Use default of 6 tabs if not specified (reduced from 10 - most Turnstile widgets need fewer tabs)
+func (s *Solver) solveTurnstileKeyboard(ctx context.Context, page *rod.Page, tabsTillVerify int, onInterstitial bool) error {
+	// Python FlareSolverr's click_verify focuses the Cloudflare checkbox with a
+	// single Tab and activates it with Space. Enter does not toggle a checkbox,
+	// and an incomplete activation mints a clearance whose redirect never
+	// completes on stricter (proxy egress) challenges.
 	tabCount := tabsTillVerify
-	if tabCount <= 0 {
+	activateKey := input.Enter
+	if onInterstitial {
+		if tabCount <= 0 {
+			tabCount = 1
+		}
+		activateKey = input.Space
+		if !sleepWithContext(ctx, 5*time.Second) {
+			return fmt.Errorf("context canceled during Turnstile solve")
+		}
+	} else if tabCount <= 0 {
+		// Use default of 6 tabs if not specified (reduced from 10 - most Turnstile widgets need fewer tabs)
 		tabCount = 6
 	}
 
-	log.Debug().Int("tab_count", tabCount).Msg("Trying keyboard navigation for Turnstile")
+	log.Debug().Int("tab_count", tabCount).Bool("interstitial", onInterstitial).Msg("Trying keyboard navigation for Turnstile")
 
 	keyboard := page.Keyboard
 
@@ -2594,18 +2663,23 @@ func (s *Solver) solveTurnstileKeyboard(ctx context.Context, page *rod.Page, tab
 		}
 	}
 
-	// Phase 2: Pre-action delay before pressing Enter
+	// Phase 2: Pre-action delay before pressing the activation key
 	if !sleepWithContext(ctx, humanize.RandomDuration(100, 250)) {
 		return fmt.Errorf("context canceled during Turnstile solve")
 	}
 
-	// Press Enter to activate the checkbox (matches Python v3.3.22)
-	if err := keyboard.Press(input.Enter); err != nil {
-		log.Debug().Err(err).Msg("Enter press failed")
-		return fmt.Errorf("failed to press Enter key: %w", err)
+	// Activate the checkbox (Space toggles it; Enter mirrors the legacy path
+	// for non-interstitial widgets).
+	if err := keyboard.Press(activateKey); err != nil {
+		log.Debug().Err(err).Msg("Activation key press failed")
+		return fmt.Errorf("failed to press activation key: %w", err)
 	}
 
-	log.Info().Msg("Sent keyboard Tab+Enter for Turnstile")
+	if onInterstitial {
+		log.Info().Msg("Sent keyboard Tab+Space for Turnstile")
+	} else {
+		log.Info().Msg("Sent keyboard Tab+Enter for Turnstile")
+	}
 
 	// Phase 2: Post-action dwell time (400-700ms)
 	if !sleepWithContext(ctx, humanize.RandomDuration(400, 700)) {
