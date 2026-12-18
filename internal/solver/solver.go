@@ -328,51 +328,27 @@ func (s *Solver) setupProxyAuth(ctx context.Context, page *rod.Page, proxy *type
 // Returns a cleanup function that should be deferred.
 // The cleanup function ensures the router goroutine exits cleanly with a timeout.
 func setupMediaBlocking(page *rod.Page) func() {
-	router := page.HijackRequests()
-
-	router.MustAdd("*", func(ctx *rod.Hijack) {
-		resourceType := ctx.Request.Type()
-		// Block images, stylesheets, fonts, and media
-		switch resourceType {
-		case proto.NetworkResourceTypeImage,
-			proto.NetworkResourceTypeStylesheet,
-			proto.NetworkResourceTypeFont,
-			proto.NetworkResourceTypeMedia:
-			ctx.Response.Fail(proto.NetworkErrorReasonBlockedByClient)
-			return
-		}
-		ctx.ContinueRequest(&proto.FetchContinueRequest{})
-	})
-
-	// Track the router goroutine for proper cleanup
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		// Add panic recovery to prevent goroutine panic from crashing the process
-		defer func() {
-			if r := recover(); r != nil {
-				log.Error().Interface("panic", r).Msg("Recovered from panic in media blocking router")
-			}
-		}()
-		router.Run()
-	}()
-
+	// Use Network.setBlockedURLs instead of Fetch.enable (HijackRequests) so we
+	// match stock Python FlareSolverr without intercepting Turnstile iframe traffic.
+	blockURLs := []string{
+		"*.png", "*.jpg", "*.jpeg", "*.gif", "*.webp", "*.bmp", "*.svg", "*.ico",
+		"*.PNG", "*.JPG", "*.JPEG", "*.GIF", "*.WEBP", "*.BMP", "*.SVG", "*.ICO",
+		"*.tiff", "*.tif", "*.jpe", "*.apng", "*.avif", "*.heic", "*.heif",
+		"*.css", "*.CSS",
+		"*.woff", "*.woff2", "*.ttf", "*.otf", "*.eot",
+		"*.WOFF", "*.WOFF2", "*.TTF", "*.OTF", "*.EOT",
+	}
+	if err := (proto.NetworkEnable{}).Call(page); err != nil {
+		log.Debug().Err(err).Msg("Network.enable failed for media blocking")
+		return func() {}
+	}
+	if err := (proto.NetworkSetBlockedURLs{Urls: blockURLs}).Call(page); err != nil {
+		log.Debug().Err(err).Msg("Network.setBlockedURLs failed for media blocking")
+		return func() {}
+	}
 	return func() {
-		// Stop the router - this signals the goroutine to exit
-		if err := router.Stop(); err != nil {
-			log.Debug().Err(err).Msg("Error stopping media blocking router")
-		}
-
-		// Wait for the goroutine to exit with a timeout
-		// Fix MEDIUM: Use time.NewTimer instead of time.After to prevent timer leak
-		timer := time.NewTimer(5 * time.Second)
-		defer timer.Stop()
-
-		select {
-		case <-done:
-			// Clean exit
-		case <-timer.C:
-			log.Warn().Msg("Media blocking goroutine did not exit cleanly within timeout")
+		if err := (proto.NetworkSetBlockedURLs{Urls: []string{}}).Call(page); err != nil {
+			log.Debug().Err(err).Msg("Error clearing Network.setBlockedURLs")
 		}
 	}
 }
@@ -1132,6 +1108,11 @@ func (s *Solver) solveWithReconnect(ctx context.Context, _ *rod.Browser, opts *S
 
 	log.Info().Msg("Phase 1 complete, cookies should be saved")
 
+	// Remove stale Chromium singleton locks left behind by SIGKILL of Phase 1.
+	for _, lockName := range []string{"SingletonLock", "SingletonSocket", "SingletonCookie"} {
+		_ = os.Remove(filepath.Join(userDataDir, lockName))
+	}
+
 	// ========================================
 	// Phase 2: Relaunch with CDP to extract results
 	// ========================================
@@ -1140,6 +1121,7 @@ func (s *Solver) solveWithReconnect(ctx context.Context, _ *rod.Browser, opts *S
 	phase2Args := []string{
 		"--no-first-run",
 		"--no-default-browser-check",
+		"--disable-dev-shm-usage",
 		"--user-data-dir=" + userDataDir,
 		"--remote-debugging-port=" + fmt.Sprintf("%d", debugPort),
 		"--window-size=1920,1080",
@@ -1148,6 +1130,7 @@ func (s *Solver) solveWithReconnect(ctx context.Context, _ *rod.Browser, opts *S
 	phase2Args = append(phase2Args, proxyArgs...)
 	phase2Args = append(phase2Args, opts.URL)
 	cmd2 := exec.Command(browserPath, phase2Args...) //nolint:gosec // browserPath is validated by findBrowserBinary
+	cmd2.Env = filteredEnv
 	cmd2.Stderr = nil
 	cmd2.Stdout = nil
 	browser.SetProcessGroup(cmd2)
@@ -1781,7 +1764,7 @@ func (s *Solver) solveLoop(ctx context.Context, page *rod.Page, sp solveParams) 
 			if !sleepWithContext(ctx, humanize.RandomDuration(5000, 5500)) {
 				return nil, types.NewChallengeTimeoutError(url)
 			}
-			if err := page.Keyboard.Press(input.Tab); err != nil {
+			if err := page.Keyboard.Type(input.Tab); err != nil {
 				log.Debug().Err(err).Msg("pystyle Tab press failed")
 			}
 			if !sleepWithContext(ctx, humanize.RandomDuration(80, 150)) {
@@ -1790,7 +1773,7 @@ func (s *Solver) solveLoop(ctx context.Context, page *rod.Page, sp solveParams) 
 			if !sleepWithContext(ctx, time.Second) {
 				return nil, types.NewChallengeTimeoutError(url)
 			}
-			if err := page.Keyboard.Press(input.Space); err != nil {
+			if err := page.Keyboard.Type(input.Space); err != nil {
 				log.Debug().Err(err).Msg("pystyle Space press failed")
 			}
 			log.Info().Msg("Sent keyboard Tab+Space for Turnstile (pystyle)")
@@ -2515,7 +2498,7 @@ func (s *Solver) isTurnstileSolvedFor(page *rod.Page, onInterstitial bool, known
 			return false;
 		})(` + string(widgetSelector) + `)`,
 		ReturnByValue: true,
-	}.Call(page)
+	}.Call(page.Timeout(3 * time.Second))
 
 	if err == nil && result != nil && result.Result != nil {
 		if result.Result.Type == proto.RuntimeRemoteObjectTypeBoolean {
@@ -2731,10 +2714,9 @@ func (s *Solver) solveTurnstileKeyboard(ctx context.Context, page *rod.Page, tab
 			tabCount = 1
 		}
 		activateKey = input.Space
-		// Reset focus before each attempt: after a failed Space/Enter the
-		// Turnstile iframe may have stolen focus, so the next Tab+Space would
-		// start from the wrong element. Mirrors Python _get_turnstile_token.
-		resetTurnstileFocus(page)
+		// Do NOT inject a DOM focus-reset helper on full-page interstitials:
+		// Tab walks naturally across widget logo/footer links and wraps onto
+		// the Turnstile checkbox (matching stock Python click_verify).
 		if !sleepWithContext(ctx, 5*time.Second) {
 			return fmt.Errorf("context canceled during Turnstile solve")
 		}
@@ -2747,10 +2729,10 @@ func (s *Solver) solveTurnstileKeyboard(ctx context.Context, page *rod.Page, tab
 
 	keyboard := page.Keyboard
 
-	// Tab through elements to reach the Turnstile checkbox
-	// Phase 2: Randomized delay between tabs (60-120ms) for human-like behavior
+	// Tab through elements to reach the Turnstile checkbox.
+	// Use Type() (keyDown + keyUp) because rod's Press() never sends keyUp.
 	for i := 0; i < tabCount; i++ {
-		if err := keyboard.Press(input.Tab); err != nil {
+		if err := keyboard.Type(input.Tab); err != nil {
 			log.Debug().Err(err).Int("tab", i).Msg("Tab press failed")
 			continue
 		}
@@ -2765,9 +2747,9 @@ func (s *Solver) solveTurnstileKeyboard(ctx context.Context, page *rod.Page, tab
 		return fmt.Errorf("context canceled during Turnstile solve")
 	}
 
-	// Activate the checkbox (Space toggles it; Enter mirrors the legacy path
-	// for non-interstitial widgets).
-	if err := keyboard.Press(activateKey); err != nil {
+	// Activate the checkbox: HTML checkboxes toggle on Space keyUp, so Type()
+	// (Press + Release) is mandatory.
+	if err := keyboard.Type(activateKey); err != nil {
 		log.Debug().Err(err).Msg("Activation key press failed")
 		return fmt.Errorf("failed to press activation key: %w", err)
 	}
@@ -2795,7 +2777,7 @@ func (s *Solver) solveTurnstileKeyboard(ctx context.Context, page *rod.Page, tab
 		if focusErr := btn.Focus(); focusErr == nil {
 			// Phase 2: Small delay before pressing Enter on Verify button
 			sleepWithContext(ctx, humanize.RandomDuration(80, 200))
-			if enterErr := keyboard.Press(input.Enter); enterErr == nil {
+			if enterErr := keyboard.Type(input.Enter); enterErr == nil {
 				log.Info().Msg("Pressed Enter on Verify button")
 			}
 		}

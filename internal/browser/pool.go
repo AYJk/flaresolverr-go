@@ -536,25 +536,29 @@ func (p *Pool) createLauncher(proxyURL string) *launcher.Launcher {
 	// ========================================
 	// Performance & Stability
 	// ========================================
-	l = l.Set("disable-background-networking").
-		Set("disable-default-apps").
-		Set("disable-extensions").
-		Set("disable-sync").
-		Set("mute-audio").
-		Set("no-zygote").
-		Set("safebrowsing-disable-auto-update")
+	if alignFlags {
+		l = l.Set("no-zygote")
+	} else {
+		l = l.Set("disable-background-networking").
+			Set("disable-default-apps").
+			Set("disable-extensions").
+			Set("disable-sync").
+			Set("mute-audio").
+			Set("no-zygote").
+			Set("safebrowsing-disable-auto-update")
 
-	// Memory limits for container environment
-	jsMaxOldSpace := "--max-old-space-size=256"
-	if p.config.LowMemoryMode {
-		jsMaxOldSpace = "--max-old-space-size=128"
-		l = l.Set("renderer-process-limit", "6")
+		// Memory limits for container environment
+		jsMaxOldSpace := "--max-old-space-size=256"
+		if p.config.LowMemoryMode {
+			jsMaxOldSpace = "--max-old-space-size=128"
+			l = l.Set("renderer-process-limit", "6")
+		}
+		l = l.Set("js-flags", jsMaxOldSpace).
+			Set("disk-cache-size", "1").
+			Set("media-cache-size", "1").
+			Set("disable-ipc-flooding-protection").
+			Set("disable-renderer-backgrounding")
 	}
-	l = l.Set("js-flags", jsMaxOldSpace).
-		Set("disk-cache-size", "1").
-		Set("media-cache-size", "1").
-		Set("disable-ipc-flooding-protection").
-		Set("disable-renderer-backgrounding")
 
 	// GPU sandbox - required for container environments
 	if !alignFlags {
