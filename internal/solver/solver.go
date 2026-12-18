@@ -4,6 +4,7 @@ package solver
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -1724,6 +1725,8 @@ func (s *Solver) solveLoop(ctx context.Context, page *rod.Page, sp solveParams) 
 		}
 	}
 	passiveDeadline := time.Now().Add(time.Duration(passiveSeconds) * time.Second)
+	pystyleWaitedReady := false
+	pystyleAttempts := 0
 
 	for attempt := 0; attempt < maxAttempts; attempt++ {
 		// Check context at the start of each iteration to fail fast
@@ -1761,23 +1764,53 @@ func (s *Solver) solveLoop(ctx context.Context, page *rod.Page, sp solveParams) 
 				}
 				return nil, types.NewChallengeTimeoutError(url)
 			}
-			if !sleepWithContext(ctx, humanize.RandomDuration(5000, 5500)) {
-				return nil, types.NewChallengeTimeoutError(url)
+			// Wait once for the Turnstile OOPIF iframe to render and stop
+			// spinning ("Verifying..." -> static checkbox) before sending the
+			// very first Tab, so Tab #1 lands directly on the checkbox instead
+			// of cycling through logo/footer links.
+			if !pystyleWaitedReady {
+				pystyleWaitedReady = true
+				switch s.waitForTurnstileCheckboxReady(ctx, page, sp.knownClearance) {
+				case "solved":
+					return s.buildResult(ctx, page, sp)
+				case "clearance":
+					log.Info().Msg("Fresh cf_clearance minted during ready wait (pystyle) - waiting for post-challenge redirect")
+					if s.waitForPostClearanceRedirect(ctx, page, url) {
+						return s.buildResult(ctx, page, sp)
+					}
+					return nil, types.NewChallengeTimeoutError(url)
+				case "canceled":
+					return nil, types.NewChallengeTimeoutError(url)
+				}
 			}
 			if err := page.Keyboard.Type(input.Tab); err != nil {
 				log.Debug().Err(err).Msg("pystyle Tab press failed")
 			}
-			if !sleepWithContext(ctx, humanize.RandomDuration(80, 150)) {
-				return nil, types.NewChallengeTimeoutError(url)
-			}
-			if !sleepWithContext(ctx, time.Second) {
+			if !sleepWithContext(ctx, humanize.RandomDuration(250, 400)) {
 				return nil, types.NewChallengeTimeoutError(url)
 			}
 			if err := page.Keyboard.Type(input.Space); err != nil {
 				log.Debug().Err(err).Msg("pystyle Space press failed")
 			}
-			log.Info().Msg("Sent keyboard Tab+Space for Turnstile (pystyle)")
-			if !sleepWithContext(ctx, 2*time.Second) {
+			pystyleAttempts++
+			log.Info().Int("attempt", pystyleAttempts).Msg("Sent keyboard Tab+Space for Turnstile (pystyle)")
+
+			// Poll title and cookies crisply so a successful hit completes in
+			// ~2-3s instead of sleeping blindly for 7-8s per retry.
+			postWait := 2600 * time.Millisecond
+			if pystyleAttempts == 1 {
+				postWait = 3800 * time.Millisecond
+			}
+			switch s.pollPystylePostKey(ctx, page, sp.knownClearance, postWait) {
+			case "solved":
+				return s.buildResult(ctx, page, sp)
+			case "clearance":
+				log.Info().Msg("Fresh cf_clearance minted on interstitial (pystyle) - waiting for post-challenge redirect")
+				if s.waitForPostClearanceRedirect(ctx, page, url) {
+					return s.buildResult(ctx, page, sp)
+				}
+				return nil, types.NewChallengeTimeoutError(url)
+			case "canceled":
 				return nil, types.NewChallengeTimeoutError(url)
 			}
 			continue
@@ -2164,6 +2197,119 @@ func (s *Solver) waitLoadExperiment(ctx context.Context, page *rod.Page) error {
 // take well over a minute on a slow proxy egress (measured ~80s through a
 // subscription HTTP proxy). Navigating to the target before that redirect
 // restarts the challenge, so this loop only waits and polls the title.
+// waitForTurnstileCheckboxReady waits (with zero JS / DOM queries) until the
+// Cloudflare Turnstile OOPIF iframe appears and its "Verifying..." spinner
+// settles into a static frame (checkbox rendered), or until the challenge
+// solves passively.
+func (s *Solver) waitForTurnstileCheckboxReady(ctx context.Context, page *rod.Page, knownClearance map[string]struct{}) string {
+	started := time.Now()
+	const (
+		maxTotalWait  = 25 * time.Second
+		maxPostIframe = 20 * time.Second
+		minPostIframe = 2 * time.Second
+		pollInterval  = 600 * time.Millisecond
+	)
+	iframeSeen := false
+	var iframeSeenAt time.Time
+	var prevHash [32]byte
+	hasPrev := false
+	sawAnimation := false
+	stableCount := 0
+
+	clip := &proto.PageViewport{
+		X: 0, Y: 0, Width: 1200, Height: 600, Scale: 0.5,
+	}
+
+	for {
+		if ctx.Err() != nil {
+			return "canceled"
+		}
+		if title, err := s.getPageTitle(page); err == nil && title != "" &&
+			!titleHasChallenge(title, s.getSelectors().ChallengeTitles) {
+			log.Info().Str("title", title).Dur("waited", time.Since(started)).Msg("Interstitial solved passively during ready wait (pystyle)")
+			return "solved"
+		}
+		if s.clearanceProvesSolved(page, true, knownClearance) {
+			return "clearance"
+		}
+
+		if !iframeSeen {
+			if res, err := (proto.TargetGetTargets{}).Call(page.Browser()); err == nil && res != nil {
+				for _, t := range res.TargetInfos {
+					if strings.Contains(t.URL, "challenges.cloudflare.com") {
+						iframeSeen = true
+						iframeSeenAt = time.Now()
+						log.Info().Dur("waited", time.Since(started)).Msg("Turnstile iframe appeared (pystyle)")
+						break
+					}
+				}
+			}
+		}
+
+		if iframeSeen && time.Since(iframeSeenAt) >= minPostIframe {
+			shot, err := (proto.PageCaptureScreenshot{
+				Format: proto.PageCaptureScreenshotFormatPng,
+				Clip:   clip,
+			}).Call(page.Timeout(2 * time.Second))
+			if err == nil && shot != nil && len(shot.Data) > 0 {
+				h := sha256.Sum256(shot.Data)
+				if !hasPrev {
+					prevHash = h
+					hasPrev = true
+				} else if h != prevHash {
+					prevHash = h
+					sawAnimation = true
+					stableCount = 0
+				} else {
+					stableCount++
+					if (sawAnimation && stableCount >= 2) || (!sawAnimation && stableCount >= 4) {
+						log.Info().
+							Dur("waited", time.Since(started)).
+							Dur("post_iframe", time.Since(iframeSeenAt)).
+							Bool("saw_animation", sawAnimation).
+							Int("stable_frames", stableCount).
+							Msg("Turnstile widget settled (pystyle)")
+						return "ready"
+					}
+				}
+			}
+		}
+
+		if time.Since(started) >= maxTotalWait || (iframeSeen && time.Since(iframeSeenAt) >= maxPostIframe) {
+			log.Info().
+				Dur("waited", time.Since(started)).
+				Bool("iframe_seen", iframeSeen).
+				Bool("saw_animation", sawAnimation).
+				Msg("Turnstile ready wait capped (pystyle)")
+			return "ready"
+		}
+
+		if !sleepWithContext(ctx, pollInterval) {
+			return "canceled"
+		}
+	}
+}
+
+// pollPystylePostKey polls Target title and cookies at 400ms cadence after
+// Tab+Space so a checkbox hit is detected as soon as cf_clearance mints.
+func (s *Solver) pollPystylePostKey(ctx context.Context, page *rod.Page, knownClearance map[string]struct{}, maxWait time.Duration) string {
+	deadline := time.Now().Add(maxWait)
+	for time.Now().Before(deadline) {
+		if !sleepWithContext(ctx, 400*time.Millisecond) {
+			return "canceled"
+		}
+		if title, err := s.getPageTitle(page); err == nil && title != "" &&
+			!titleHasChallenge(title, s.getSelectors().ChallengeTitles) {
+			log.Info().Str("title", title).Msg("Interstitial navigated after Tab+Space (pystyle)")
+			return "solved"
+		}
+		if s.clearanceProvesSolved(page, true, knownClearance) {
+			return "clearance"
+		}
+	}
+	return "continue"
+}
+
 const postClearanceGrace = 150 * time.Second
 
 // waitForPostClearanceRedirect waits for a Cloudflare interstitial page to
