@@ -27,6 +27,12 @@ const (
 	// Sized generously (10s) so transient CPU spikes on 1-2 vCPU hosts do not
 	// falsely declare an active sessionHost dead.
 	sessionHostProbeTimeout = 10 * time.Second
+	// defaultDestroyWaitTimeout bounds how long Destroy waits for in-flight page
+	// references to drain before force-evicting the session.
+	defaultDestroyWaitTimeout = 5 * time.Second
+	// defaultForceTeardownGrace bounds how long Destroy waits for async forced
+	// teardown before returning so a wedged tab cannot stall sessions.destroy.
+	defaultForceTeardownGrace = 500 * time.Millisecond
 )
 
 // Maximum number of concurrent page references allowed per session.
@@ -127,6 +133,10 @@ type Manager struct {
 	// exists. Lock ordering: hostMu is never held while acquiring mu.
 	hostMu sync.Mutex
 	host   *sessionHost
+
+	// Optional test overrides; zero values use the package defaults.
+	destroyWaitTimeout time.Duration
+	forceTeardownGrace time.Duration
 }
 
 // NewManager creates a new session manager.
@@ -410,10 +420,26 @@ func (m *Manager) Get(id string) (*Session, error) {
 	return session, nil
 }
 
+func (m *Manager) destroyTimeout() time.Duration {
+	if m.destroyWaitTimeout > 0 {
+		return m.destroyWaitTimeout
+	}
+	return defaultDestroyWaitTimeout
+}
+
+func (m *Manager) teardownGrace() time.Duration {
+	if m.forceTeardownGrace > 0 {
+		return m.forceTeardownGrace
+	}
+	return defaultForceTeardownGrace
+}
+
 // Destroy removes a session and closes its resources.
 // The browser is returned to the pool after cleanup.
 // Uses reference counting to safely wait for in-flight page operations.
-// Returns ErrSessionInUse if the session is still being used after timeout.
+// If in-flight operations fail to drain within the wait timeout after being
+// cancelled, the session is unconditionally evicted from the active map and
+// torn down asynchronously so wedged tabs cannot leak or deadlock future calls.
 func (m *Manager) Destroy(id string) error {
 	m.mu.Lock()
 	session, exists := m.sessions[id]
@@ -437,22 +463,34 @@ func (m *Manager) Destroy(id string) error {
 	session.CancelActiveOp()
 
 	// Wait for any in-flight page operations to complete (up to 5 seconds)
-	if !session.waitForReferences(5 * time.Second) {
-		// The session is still in use, so the destroy did not happen. Reopen it:
-		// leaving closing=true would strand a session that Get reports as missing
-		// but that still holds its browser and blocks re-creating the ID.
-		session.closing.Store(false)
-		log.Warn().
-			Str("session_id", id).
-			Int32("ref_count", session.refCount.Load()).
-			Msg("Session destroy: timed out waiting for page references, session left active")
-		return types.ErrSessionInUse
-	}
+	drained := session.waitForReferences(m.destroyTimeout())
 
-	// Now safe to remove from map
+	// Unconditionally remove from map so a stuck operation never leaves a zombie
+	// session in m.sessions or consumes a MAX_SESSIONS slot.
 	m.mu.Lock()
 	delete(m.sessions, id)
 	m.mu.Unlock()
+
+	if !drained {
+		// Cancel again in case an operation registered right as closing flipped.
+		session.CancelActiveOp()
+		log.Warn().
+			Str("session_id", id).
+			Int32("ref_count", session.refCount.Load()).
+			Msg("Session destroy: timed out waiting for page references, force-evicting session")
+
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			m.teardown(session)
+		}()
+
+		select {
+		case <-done:
+		case <-time.After(m.teardownGrace()):
+		}
+		return nil
+	}
 
 	m.teardown(session)
 
@@ -464,26 +502,59 @@ func (m *Manager) Destroy(id string) error {
 	return nil
 }
 
+func runWithRecover(step, sessionID string, fn func()) {
+	if fn == nil {
+		return
+	}
+	defer func() {
+		if r := recover(); r != nil {
+			log.Error().
+				Interface("panic", r).
+				Str("session_id", sessionID).
+				Str("step", step).
+				Msg("Recovered panic during session teardown")
+		}
+	}()
+	fn()
+}
+
 // teardown closes a session's page and hands its browser back: dedicated
 // browsers are cleaned up, pooled ones released. The caller must have won the
 // session's closing flag and removed it from the map, so teardown runs exactly
 // once per session.
 func (m *Manager) teardown(session *Session) {
-	// Safely extract and clear page reference under lock to prevent double-close
+	// Safely extract and clear page/cleanup references under lock to prevent double-close
 	session.mu.Lock()
 	page := session.Page
 	session.Page = nil
+	proxyAuthCleanup := session.proxyAuthCleanup
+	session.proxyAuthCleanup = nil
 	session.mu.Unlock()
 
 	// Close page outside lock (slow I/O)
 	if page != nil {
-		if err := page.Timeout(sessionPageCloseTimeout).Close(); err != nil {
-			log.Warn().Err(err).Str("session_id", session.ID).Msg("Error closing session page")
-		}
+		runWithRecover("close_page", session.ID, func() {
+			if err := page.Timeout(sessionPageCloseTimeout).Close(); err != nil {
+				log.Warn().Err(err).Str("session_id", session.ID).Msg("Error closing session page")
+			}
+		})
 	}
 
-	if session.proxyAuthCleanup != nil {
-		session.proxyAuthCleanup()
+	if proxyAuthCleanup != nil {
+		runWithRecover("proxy_auth_cleanup", session.ID, proxyAuthCleanup)
+	}
+
+	// Hosted session: drop its isolated browser context (cookies, storage) and its
+	// claim on the shared session browser. Handled before checking session.Browser
+	// so host.sessions is always decremented without disturbing sibling sessions.
+	if session.host != nil {
+		if session.disposeContext != nil {
+			runWithRecover("dispose_context", session.ID, session.disposeContext)
+		}
+		runWithRecover("release_host", session.ID, func() {
+			m.releaseHost(session.host)
+		})
+		return
 	}
 
 	// CRITICAL: Return browser to pool, or fully tear down if session owns it.
@@ -492,19 +563,20 @@ func (m *Manager) teardown(session *Session) {
 		return
 	}
 	switch {
-	case session.host != nil:
-		// Hosted session: drop its browser context (cookies, storage) and its
-		// claim on the shared session browser.
-		session.disposeContext()
-		m.releaseHost(session.host)
 	case session.OwnsBrowser && m.pool != nil:
-		m.pool.CleanupBrowser(session.Browser)
+		runWithRecover("cleanup_owned_browser", session.ID, func() {
+			m.pool.CleanupBrowser(session.Browser)
+		})
 	case session.OwnsBrowser:
-		if err := session.Browser.Close(); err != nil {
-			log.Warn().Err(err).Str("session_id", session.ID).Msg("Error closing session-owned browser")
-		}
+		runWithRecover("close_owned_browser", session.ID, func() {
+			if err := session.Browser.Close(); err != nil {
+				log.Warn().Err(err).Str("session_id", session.ID).Msg("Error closing session-owned browser")
+			}
+		})
 	case m.pool != nil:
-		m.pool.Release(session.Browser)
+		runWithRecover("release_pooled_browser", session.ID, func() {
+			m.pool.Release(session.Browser)
+		})
 	}
 }
 
@@ -954,9 +1026,16 @@ func (s *Session) Hosted() bool {
 
 // SetActiveCancel registers (or clears when cancel is nil) the CancelFunc for
 // the request currently executing on this session so Destroy/Close can abort
-// stuck operations promptly instead of failing with ErrSessionInUse.
+// stuck operations promptly instead of stalling teardown. If the session is
+// already closing, a non-nil cancel is invoked immediately.
 func (s *Session) SetActiveCancel(cancel context.CancelFunc) {
 	s.activeCancelMu.Lock()
+	if cancel != nil && s.closing.Load() {
+		s.activeCancel = nil
+		s.activeCancelMu.Unlock()
+		cancel()
+		return
+	}
 	s.activeCancel = cancel
 	s.activeCancelMu.Unlock()
 }

@@ -170,10 +170,12 @@ func TestCleanupExpiredSkipsSessionInUse(t *testing.T) {
 	}
 }
 
-// TestDestroyTimeoutLeavesSessionUsable verifies a Destroy that gives up
-// because the session is busy does not strand it in a half-destroyed state.
-func TestDestroyTimeoutLeavesSessionUsable(t *testing.T) {
+// TestDestroyTimeoutForceEvictsSession verifies a Destroy that times out
+// waiting for a stuck page reference still evicts the session from the map,
+// cancels/tears down its resources, and never strands a zombie session.
+func TestDestroyTimeoutForceEvictsSession(t *testing.T) {
 	pool, manager := newPoolAndManager(t)
+	manager.destroyWaitTimeout = 100 * time.Millisecond
 
 	sess, err := manager.Create("session-a", mustAcquire(t, pool), 0)
 	if err != nil {
@@ -184,17 +186,16 @@ func TestDestroyTimeoutLeavesSessionUsable(t *testing.T) {
 	if page == nil {
 		t.Fatal("AcquirePage returned nil")
 	}
+	defer release()
 
-	if err := manager.Destroy("session-a"); !errors.Is(err, types.ErrSessionInUse) {
-		t.Fatalf("Destroy of busy session = %v, want ErrSessionInUse", err)
-	}
-	if _, err := manager.Get("session-a"); err != nil {
-		t.Fatalf("session unusable after failed Destroy: %v", err)
-	}
-
-	release()
 	if err := manager.Destroy("session-a"); err != nil {
-		t.Fatalf("Destroy after release failed: %v", err)
+		t.Fatalf("Destroy of busy session = %v, want nil (force eviction)", err)
+	}
+	if _, err := manager.Get("session-a"); !errors.Is(err, types.ErrSessionNotFound) {
+		t.Fatalf("Get after forced Destroy = %v, want ErrSessionNotFound", err)
+	}
+	if got := manager.Count(); got != 0 {
+		t.Fatalf("Count() after forced Destroy = %d, want 0", got)
 	}
 	if got := pool.Available(); got != pool.Size() {
 		t.Errorf("Available() = %d, want %d", got, pool.Size())

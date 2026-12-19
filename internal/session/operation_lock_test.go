@@ -233,3 +233,128 @@ func TestDestroy_CancelsActiveOperationAndReleasesPromptly(t *testing.T) {
 		t.Errorf("Destroy() took %v, expected immediate cancellation", elapsed)
 	}
 }
+
+func TestDestroy_TimeoutForceEvictsAndPreservesSiblingHostSession(t *testing.T) {
+	host := &sessionHost{sessions: 2}
+	m := &Manager{
+		sessions:           make(map[string]*Session),
+		stopCh:             make(chan struct{}),
+		host:               host,
+		destroyWaitTimeout: 60 * time.Millisecond,
+		forceTeardownGrace: 200 * time.Millisecond,
+	}
+
+	var disposed atomic.Bool
+	var authCleaned atomic.Bool
+	var opCancelled atomic.Bool
+
+	wedged := &Session{
+		ID:        "wedged-lane",
+		CreatedAt: time.Now(),
+		host:      host,
+		disposeContext: func() {
+			disposed.Store(true)
+			panic("simulated CDP panic during context dispose")
+		},
+		proxyAuthCleanup: func() {
+			authCleaned.Store(true)
+		},
+	}
+	// Hold refCount=1 permanently to simulate a wedged goroutine ignoring ctx.Done().
+	wedged.refCount.Store(1)
+	wedged.SetActiveCancel(func() {
+		opCancelled.Store(true)
+	})
+
+	healthy := &Session{
+		ID:        "healthy-lane",
+		CreatedAt: time.Now(),
+		host:      host,
+	}
+
+	m.sessions[wedged.ID] = wedged
+	m.sessions[healthy.ID] = healthy
+
+	if err := m.Destroy(wedged.ID); err != nil {
+		t.Fatalf("Destroy(wedged) = %v, want nil", err)
+	}
+	if !opCancelled.Load() {
+		t.Error("expected CancelActiveOp to be called on wedged session")
+	}
+	if _, err := m.Get(wedged.ID); !errors.Is(err, types.ErrSessionNotFound) {
+		t.Errorf("Get(wedged) = %v, want ErrSessionNotFound", err)
+	}
+	if _, err := m.Get(healthy.ID); err != nil {
+		t.Errorf("sibling healthy session was affected: %v", err)
+	}
+	if got := m.Count(); got != 1 {
+		t.Errorf("Count() = %d, want 1", got)
+	}
+	if !authCleaned.Load() {
+		t.Error("expected proxyAuthCleanup to run during forced teardown")
+	}
+	if !disposed.Load() {
+		t.Error("expected disposeContext to run during forced teardown")
+	}
+
+	m.hostMu.Lock()
+	remainingHost := m.host
+	remainingHostSessions := host.sessions
+	m.hostMu.Unlock()
+	if remainingHost != host {
+		t.Error("shared sessionHost was cleared while sibling session is still active")
+	}
+	if remainingHostSessions != 1 {
+		t.Errorf("host.sessions = %d, want 1 (must decrement even when disposeContext panics)", remainingHostSessions)
+	}
+}
+
+func TestDestroy_TimeoutDoesNotBlockOnHangingTeardown(t *testing.T) {
+	host := &sessionHost{sessions: 1}
+	unblockDispose := make(chan struct{})
+	defer close(unblockDispose)
+
+	m := &Manager{
+		sessions:           make(map[string]*Session),
+		stopCh:             make(chan struct{}),
+		host:               host,
+		destroyWaitTimeout: 40 * time.Millisecond,
+		forceTeardownGrace: 60 * time.Millisecond,
+	}
+
+	wedged := &Session{
+		ID:        "hanging-teardown",
+		CreatedAt: time.Now(),
+		host:      host,
+		disposeContext: func() {
+			<-unblockDispose
+		},
+	}
+	wedged.refCount.Store(1)
+	m.sessions[wedged.ID] = wedged
+
+	start := time.Now()
+	if err := m.Destroy(wedged.ID); err != nil {
+		t.Fatalf("Destroy() = %v, want nil", err)
+	}
+	if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+		t.Errorf("Destroy() blocked for %v on hanging teardown", elapsed)
+	}
+	if got := m.Count(); got != 0 {
+		t.Errorf("Count() = %d, want 0", got)
+	}
+}
+
+func TestSetActiveCancel_ClosingSessionCancelsImmediately(t *testing.T) {
+	sess := &Session{ID: "already-closing"}
+	sess.closing.Store(true)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	sess.SetActiveCancel(cancel)
+
+	select {
+	case <-ctx.Done():
+	default:
+		t.Fatal("expected SetActiveCancel to cancel immediately when session is already closing")
+	}
+}
